@@ -61,7 +61,7 @@ python scan2cast.py
 | **Base thickness** | How thick the flat base is, measured below the lowest point of the scan. | 8 mm |
 | **Trim height** | Cuts away scan material below this height, measured up from the lowest point. 0 means no trim. | 0 mm |
 | **Base smoothing** | How smooth and rounded the outline of the base wall is, from 2 to 20 mm. It only affects the new base, never the teeth. | 4 mm |
-| **Print orientation** | On: each cast stands on its base at height 0, ready to print. Off: both casts stay in the closed-bite position. | On |
+| **Print orientation** | On: each cast stands on its base at height 0, ready to print. Off: both casts stay in the closed-bite position. | Off |
 
 ### File names that are matched automatically
 
