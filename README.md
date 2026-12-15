@@ -115,6 +115,15 @@ The app is created in `dist\Scan2Cast\Scan2Cast.exe`. Zip the whole `dist\Scan2C
 
 The geometry code is in `scan2cast_core.py`, with no GUI code. The app window is in `scan2cast.py`.
 
+## Development
+
+```powershell
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests use synthetic arch shapes, so no patient data is needed or stored in the repository. The `.gitignore` blocks mesh files (`*.stl`, `*.ply`, `*.obj`, …) so scans can't be committed by accident.
+
 ## Dependencies
 
 Pinned versions are in [`requirements.txt`](requirements.txt).
@@ -130,6 +139,12 @@ Pinned versions are in [`requirements.txt`](requirements.txt).
 | [PySide6](https://doc.qt.io/qtforpython-6/) | The app window (Qt) |
 | [pyvista](https://pyvista.org), [pyvistaqt](https://qtdocs.pyvista.org), [vtk](https://vtk.org) | The 3D view |
 
+Development only, in [`requirements-dev.txt`](requirements-dev.txt):
+
+| Package | Used for |
+|---|---|
+| pytest | Running the tests |
+| pyinstaller | Building the standalone Windows app |
 
 ## Disclaimer
 
