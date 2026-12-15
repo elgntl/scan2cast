@@ -1,0 +1,327 @@
+"""Scan2Cast geometry: turn open intraoral scans into closed, printable casts.
+
+This module has no GUI code, so it can be tested and reused on its own.
+"""
+import os
+import re
+
+import numpy as np
+import trimesh
+import mapbox_earcut as earcut
+from scipy.ndimage import gaussian_filter1d
+
+MESH_EXTS = (".stl", ".ply", ".obj", ".off")
+
+
+class Cancelled(Exception):
+    """Raised from a progress callback to stop cast generation."""
+
+
+# ---------------------------------------------------------------- loading
+
+def largest_part(m):
+    parts = m.split(only_watertight=False)
+    if len(parts) == 0:
+        raise ValueError("The mesh is empty.")
+    m = max(parts, key=lambda p: len(p.faces))
+    m.remove_unreferenced_vertices()
+    return m
+
+
+def boundary_loops(m):
+    loops = [l[:-1] for l in m.outline().discrete if len(l) > 4]
+    loops.sort(key=len, reverse=True)
+    if not loops:
+        raise ValueError("No open boundary found - the scan is already closed or empty.")
+    return loops
+
+
+def load_raw(path):
+    m = trimesh.load(path, force="mesh")
+    if not isinstance(m, trimesh.Trimesh) or len(m.faces) == 0:
+        raise ValueError(f"No triangles found in {os.path.basename(path)}.")
+    return largest_part(m)
+
+
+# ---------------------------------------------------------------- opposing jaw
+
+_ROLE_WORDS = {"upper": "upper", "maxillary": "upper", "maxilla": "upper", "u": "upper",
+               "lower": "lower", "mandibular": "lower", "mandible": "lower", "l": "lower"}
+_ROLE_RE = re.compile(
+    r"(?<![a-z])(maxillary|mandibular|maxilla|mandible|upper|lower|u|l)(?=jaw|arch|[^a-z]|$)",
+    re.IGNORECASE)
+
+
+def _role_and_key(path):
+    stem = os.path.splitext(os.path.basename(path))[0]
+    found = list(_ROLE_RE.finditer(stem))
+    if not found:
+        return None, None
+    hit = found[-1]                               # the jaw word is usually last
+    key = (stem[:hit.start()] + "#" + stem[hit.end():]).lower()
+    return _ROLE_WORDS[hit.group(1).lower()], key
+
+
+def detect_role(path):
+    """'upper', 'lower' or None, from words like upper/maxillary/UpperJaw/_u in the file name."""
+    return _role_and_key(path)[0]
+
+
+def find_opposing(path):
+    """Mesh files in the same folder whose name is this one's with the jaw word swapped."""
+    role, key = _role_and_key(path)
+    if role is None:
+        return []
+    folder = os.path.dirname(os.path.abspath(path))
+    me = os.path.normcase(os.path.abspath(path))
+    out = []
+    for name in sorted(os.listdir(folder)):
+        full = os.path.join(folder, name)
+        if (os.path.splitext(name)[1].lower() not in MESH_EXTS
+                or os.path.normcase(full) == me or not os.path.isfile(full)):
+            continue
+        r, k = _role_and_key(name)
+        if r is not None and r != role and k == key:
+            out.append(full)
+    return out
+
+
+# ---------------------------------------------------------------- alignment
+
+def rot180x():
+    return trimesh.transformations.rotation_matrix(np.pi, [1, 0, 0])
+
+
+def flip(m):
+    m = m.copy()
+    m.apply_transform(rot180x())
+    return m
+
+
+def compute_frame(raw):
+    """ONE shared transform for all loaded arches, so their bite relationship is kept."""
+    allv = np.vstack([m.vertices for m in raw.values()])
+    c = allv.mean(axis=0)
+    _, vec = np.linalg.eigh(np.cov((allv - c).T))      # ascending variance
+    R = np.vstack([vec[:, 2], vec[:, 1], vec[:, 0]])   # thinnest axis -> Z (occlusal)
+    if np.linalg.det(R) < 0:
+        R[2] *= -1
+    T = np.eye(4)
+    T[:3, :3] = R
+    T[:3, 3] = -R @ c
+    return T
+
+
+def back_is_above(m):
+    try:
+        outer = boundary_loops(m)[0]
+    except ValueError:
+        return False
+    return outer[:, 2].mean() > m.vertices[:, 2].mean()
+
+
+def needs_flip(scans):
+    """Convention: upper arch above the lower one (upper teeth point down)."""
+    up, lo = scans.get("upper"), scans.get("lower")
+    if up is not None and lo is not None:
+        d = up.vertices[:, 2].mean() - lo.vertices[:, 2].mean()
+        if abs(d) > 1.0:
+            return d < 0
+    if up is not None:
+        return not back_is_above(up)
+    return back_is_above(lo)
+
+
+def align(raw, extra_flip=False):
+    """Move all arches into one shared frame: Z = biting direction, upper above lower."""
+    T = compute_frame(raw)
+
+    def apply(t):
+        out = {}
+        for r, m in raw.items():
+            c = m.copy()
+            c.apply_transform(t)
+            out[r] = c
+        return out
+
+    if needs_flip(apply(T)):
+        T = rot180x() @ T
+    if extra_flip:
+        T = rot180x() @ T
+    return apply(T)
+
+
+# ---------------------------------------------------------------- cast building
+
+def triangulate(pts2d):
+    idx = earcut.triangulate_float64(
+        np.ascontiguousarray(pts2d, dtype=np.float64),
+        np.array([len(pts2d)], dtype=np.uint32))
+    return idx.reshape(-1, 3)
+
+
+def _resample(curve, m):
+    """Resample a closed 3D loop to m points evenly spaced by arc length."""
+    c = np.vstack([curve, curve[:1]])
+    d = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(c, axis=0), axis=1))]
+    t = np.linspace(0, d[-1], m, endpoint=False)
+    pts = np.column_stack([np.interp(t, d, c[:, k]) for k in range(3)])
+    return pts, d / d[-1]
+
+
+def _zipper(n, m, t_a, offset_b):
+    """Triangle strip joining a fine loop A (n pts, indices 0..n-1) to a coarse loop B
+    (m pts, indices offset_b..). t_a = arc-length fraction of each A point (len n+1)."""
+    t_b = np.arange(m + 1) / m
+    faces, i, j = [], 0, 0
+    while i < n or j < m:
+        if i < n and (j >= m or t_a[i + 1] <= t_b[j + 1]):
+            faces.append([i, (i + 1) % n, offset_b + j % m])
+            i += 1
+        else:
+            faces.append([i % n, offset_b + (j + 1) % m, offset_b + j])
+            j += 1
+    return np.array(faces)
+
+
+def build_skirt(outer, z_base, smooth_mm):
+    """Wall from the ragged scan edge down to a flat base.
+    Only the first thin band touches the ragged edge; everything below is a clean,
+    evenly sampled, smooth outline so the surface has no streaks."""
+    n = len(outer)
+    closed = np.vstack([outer, outer[:1]])
+    mean_seg = np.linalg.norm(np.diff(closed, axis=0), axis=1).mean()
+    perimeter = mean_seg * n
+    smooth_mm = max(smooth_mm, 2.0)               # below ~2 mm the wall would copy scan noise
+    m = int(np.clip(perimeter / 0.6, 64, 4000))
+    K, V = 4, 2                                   # transition rings, vertical rings
+    # The smoothing band may use at most half the height between the scan edge and the base,
+    # otherwise its last ring reaches (or passes) the base and the wall folds onto itself.
+    room = outer[:, 2].min() - z_base
+    drop = min(max(1.0, 0.4 * smooth_mm), 0.5 * room)
+
+    def smooth(mm):
+        return gaussian_filter1d(outer, max(mm / mean_seg, 1e-3), axis=0, mode="wrap")
+
+    rings = []
+    t_a = None
+    for k in range(1, K + 1):
+        w = k / K
+        curve = smooth(smooth_mm * w)
+        pts, frac = _resample(curve, m)
+        if k == 1:
+            t_a = frac                             # arc fraction of each A point along this curve
+        pts = pts.copy()
+        pts[:, 2] -= drop * w
+        rings.append(pts)
+    last = rings[-1]
+    for q in range(1, V + 1):
+        r = last.copy()
+        r[:, 2] = last[:, 2] * (1 - q / V) + z_base * (q / V)
+        rings.append(r)
+
+    verts = np.vstack([outer] + rings)
+    faces = [_zipper(n, m, t_a, n)]
+    for k in range(len(rings) - 1):
+        a0 = n + k * m
+        b0 = n + (k + 1) * m
+        i = np.arange(m)
+        j = (i + 1) % m
+        faces.append(np.column_stack([a0 + i, a0 + j, b0 + j]))
+        faces.append(np.column_stack([a0 + i, b0 + j, b0 + i]))
+    cap = triangulate(rings[-1][:, :2]) + n + (len(rings) - 1) * m
+    faces.append(cap)
+    return verts, np.vstack(faces)
+
+
+def build_cast(mesh, base_mm, trim_mm, smooth_mm=3.0, progress=None):
+    """Close an open scan (teeth up) into a solid cast with a flat base.
+
+    progress(fraction, message) is called as work advances; it may raise Cancelled.
+    """
+    def report(f, msg):
+        if progress is not None:
+            progress(f, msg)
+
+    report(0.05, "Preparing scan")
+    m = mesh.copy()
+
+    # Optional flat trim to remove excess material below the gingival margin
+    if trim_mm > 0:
+        z0, z1 = m.vertices[:, 2].min(), m.vertices[:, 2].max()
+        err = ValueError(f"Trim height {trim_mm:g} mm removes the whole scan "
+                         f"(it is only {z1 - z0:.1f} mm tall). Use a smaller trim height.")
+        if trim_mm >= z1 - z0:
+            raise err
+        m = m.slice_plane([0, 0, z0 + trim_mm], [0, 0, 1], cap=False)
+        if m is None or len(m.faces) == 0:
+            raise err
+        m.merge_vertices()
+        m = largest_part(m)
+        report(0.15, "Trimmed")
+
+    report(0.25, "Finding the scan edge")
+    loops = boundary_loops(m)
+    outer = loops[0]
+    z_base = m.vertices[:, 2].min() - base_mm
+
+    report(0.35, "Building the base wall")
+    verts, faces = build_skirt(outer, z_base, smooth_mm)
+    parts = [trimesh.Trimesh(verts, faces, process=False)]
+
+    report(0.6, "Filling small holes")
+    for loop in loops[1:]:
+        k = len(loop)
+        c = loop.mean(axis=0)
+        v = np.vstack([loop, c])
+        f = [[i, (i + 1) % k, k] for i in range(k)]
+        parts.append(trimesh.Trimesh(v, f, process=False))
+
+    report(0.75, "Joining and orienting surfaces")
+    solid = trimesh.util.concatenate([m] + parts)
+    solid.merge_vertices()
+    trimesh.repair.fix_winding(solid)
+    trimesh.repair.fix_normals(solid)
+    report(1.0, "Done")
+    return solid
+
+
+# ---------------------------------------------------------------- printability
+
+def check_cast(mesh):
+    """Printability report: watertight, consistent winding, positive volume."""
+    open_edges = len(trimesh.grouping.group_rows(mesh.edges_sorted, require_count=1))
+    watertight = bool(mesh.is_watertight)
+    return {
+        "watertight": watertight,
+        "open_edges": open_edges,
+        "winding_ok": bool(mesh.is_winding_consistent),
+        "volume": float(mesh.volume) if watertight else 0.0,
+    }
+
+
+def repair_cast(mesh):
+    """Try to close small gaps left in a cast. Returns a repaired copy."""
+    m = mesh.copy()
+    m.merge_vertices()
+    m.update_faces(m.nondegenerate_faces())
+    m.update_faces(m.unique_faces())
+    m.remove_unreferenced_vertices()
+    trimesh.repair.fill_holes(m)
+    trimesh.repair.fix_winding(m)
+    trimesh.repair.fix_normals(m)
+    return m
+
+
+def make_cast(scan, base_mm, trim_mm, smooth_mm, progress=None):
+    """build_cast + watertight check, with one automatic repair attempt.
+    Returns (solid, report); report['repaired'] says whether a repair was needed."""
+    solid = build_cast(scan, base_mm, trim_mm, smooth_mm, progress)
+    report = check_cast(solid)
+    report["repaired"] = False
+    if not (report["watertight"] and report["winding_ok"]):
+        fixed = repair_cast(solid)
+        fixed_report = check_cast(fixed)
+        if fixed_report["watertight"]:
+            solid, report = fixed, dict(fixed_report, repaired=True)
+    return solid, report

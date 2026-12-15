@@ -1,2 +1,151 @@
-# scan2cast
-a vibe coded algorithm to make 3d dental casts from intraoral scans using easy to follow procedure that is so beneficial in less time consuming
+# Scan2Cast
+
+A vibe-coded desktop app that turns 3D intraoral scans into printable dental casts. The steps are easy to follow and save time compared with building the base by hand.
+
+Open the upper and/or lower arch scan, press **Generate casts** and export watertight STL files. They are ready for your slicer, with a flat base and the bite between the arches kept.
+
+![Scan2Cast main window with an upper and lower cast](docs/screenshot.png)
+<sub>Screenshot made with synthetic demo scans, not patient data.</sub>
+
+---
+
+## Features
+
+- **Upper, lower or both arches.** Both arches are moved together, so their bite relationship (registration) is never lost.
+- **Finds the opposing jaw for you.** Open `Smith_UpperJaw.stl` and Scan2Cast spots `Smith_LowerJaw.stl` in the same folder and offers to load it too.
+- **Clean, flat base.** A smooth wall is built from the ragged scan edge down to a flat base. Teeth and gums from the scan are never changed.
+- **Watertight check.** Every cast is checked after it is built:
+  - ✔ means it is a closed solid, ready to print.
+  - Small gaps are repaired automatically.
+  - Any remaining gaps are shown as red lines, and you're warned before exporting.
+- **Progress window.** Shows the percentage and current step while the casts are built, with a Cancel button.
+- **Built-in tutorial.** A guided tour explains every control the first time you open the app. Press **?** to see it again, or hover over any control for a short note.
+  <br><img src="docs/tutorial.png" alt="The built-in tutorial highlighting the Generate casts button" width="640">
+- **Two export orientations:** print-ready (base flat on the build plate, teeth up) or the closed-bite position.
+
+## Install
+
+You need **Python 3.12** (64-bit). It was tested on Windows 10 and should also work on macOS and Linux.
+
+```powershell
+git clone https://github.com/elgntl/scan2cast.git
+cd scan2cast
+python -m venv scan2cast_env
+scan2cast_env\Scripts\activate          # macOS/Linux: source scan2cast_env/bin/activate
+pip install -r requirements.txt
+```
+
+## Run
+
+```powershell
+python scan2cast.py
+```
+
+## How to use
+
+1. **Load scans:** press **Open upper arch…** and/or **Open lower arch…**.
+   - Accepted formats are STL, PLY, OBJ and OFF.
+   - If the matching scan for the other jaw is in the same folder, you'll be asked whether to load it too.
+   - If the upper arch isn't shown above the lower one, press **Flip up/down**.
+2. **Cast settings:** adjust them if needed (see below).
+3. **Generate casts:** a progress window shows how far along it is. When it finishes, the **Status** panel shows for each cast:
+   - whether it is watertight
+   - its volume
+   - its size
+4. **Export:** press **Export STL files…** and pick a name such as `Smith.stl`. You get `Smith_upper.stl` and `Smith_lower.stl`.
+
+### Settings
+
+| Setting | What it does | Default |
+|---|---|---|
+| **Base thickness** | How thick the flat base is, measured below the lowest point of the scan. | 8 mm |
+| **Trim height** | Cuts away scan material below this height, measured up from the lowest point. 0 means no trim. | 0 mm |
+| **Base smoothing** | How smooth and rounded the outline of the base wall is, from 2 to 20 mm. It only affects the new base, never the teeth. | 4 mm |
+| **Print orientation** | On: each cast stands on its base at height 0, ready to print. Off: both casts stay in the closed-bite position. | On |
+
+### File names that are matched automatically
+
+When you open one jaw, Scan2Cast looks in the same folder for a file with the same name where only the jaw word is swapped:
+
+| Upper | Lower |
+|---|---|
+| `…upper…`, `…UpperJaw…` | `…lower…`, `…LowerJaw…` |
+| `…maxillary…`, `…maxilla…` | `…mandibular…`, `…mandible…` |
+| `…_u` | `…_l` |
+
+The rest of the name has to match, so `Smith_upper.stl` is never paired with `Jones_lower.stl`. You're always asked before anything extra is loaded.
+
+### 3D view controls
+
+| Action | Control |
+|---|---|
+| Rotate | Left-drag |
+| Zoom | Scroll, or right-drag |
+| Move | Middle-drag, or Shift + left-drag |
+
+## Build a standalone Windows app
+
+To share Scan2Cast with someone who doesn't have Python installed:
+
+```powershell
+scan2cast_env\Scripts\activate
+build_exe.bat
+```
+
+The app is created in `dist\Scan2Cast\Scan2Cast.exe`. Zip the whole `dist\Scan2Cast` folder to share it.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| "No open boundary found" | The scan is already a closed solid, or it is empty. Scan2Cast needs the open scan exported by the scanner. |
+| "Trim height … removes the whole scan" | The trim height is larger than the scan is tall. Lower it. |
+| Cast is ✖ not watertight | Try a different **Base smoothing** or **Trim height**. The gaps are shown in red. If it persists, repair the scan in your scanner software or in Meshmixer and try again. |
+| The two arches are far apart, or a warning says they don't share a coordinate system | Export both arches from the same scanner case without moving them, so they keep their bite position. |
+| Upper arch is shown below the lower one | Press **Flip up/down**. |
+
+## How it works
+
+1. **Load:** each scan is loaded, and only its largest connected piece is kept, which removes floating debris.
+2. **Align:** both arches go into one shared frame found by principal-component analysis. The thinnest direction becomes the biting (Z) axis, and the upper arch is placed above the lower one. Because both arches use the same transform, the bite is kept.
+3. **Build the cast:** working with the teeth facing up, the scan's open edge is found.
+   - A wall is built from that edge downwards, through gradually smoothed and evenly resampled rings, to a flat, triangulated base.
+   - Small holes inside the scan are filled.
+4. **Check:** each cast is tested for watertightness, consistent face orientation and positive volume, and repaired automatically if needed.
+
+The geometry code is in `scan2cast_core.py`, with no GUI code. The app window is in `scan2cast.py`.
+
+## Development
+
+```powershell
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests use synthetic arch shapes, so no patient data is needed or stored in the repository. The `.gitignore` blocks mesh files (`*.stl`, `*.ply`, `*.obj`, …) so scans can't be committed by accident.
+
+## Dependencies
+
+Pinned versions are in [`requirements.txt`](requirements.txt).
+
+| Package | Used for |
+|---|---|
+| [numpy](https://numpy.org) | Array math |
+| [scipy](https://scipy.org) | Smoothing the base outline |
+| [trimesh](https://trimesh.org) | Loading, editing, checking and exporting meshes |
+| [networkx](https://networkx.org) | Needed by trimesh to find scan edges and fix face orientation |
+| [shapely](https://shapely.readthedocs.io) | Needed by trimesh for the trim cut |
+| [mapbox_earcut](https://github.com/skogler/mapbox_earcut_python) | Triangulating the flat base |
+| [PySide6](https://doc.qt.io/qtforpython-6/) | The app window (Qt) |
+| [pyvista](https://pyvista.org), [pyvistaqt](https://qtdocs.pyvista.org), [vtk](https://vtk.org) | The 3D view |
+
+Development only, in [`requirements-dev.txt`](requirements-dev.txt):
+
+| Package | Used for |
+|---|---|
+| pytest | Running the tests |
+| pyinstaller | Building the standalone Windows app |
+
+## Disclaimer
+
+Scan2Cast is a helper tool, not a certified medical device. Always check every cast before using it clinically.

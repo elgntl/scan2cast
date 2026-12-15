@@ -1,0 +1,774 @@
+"""
+Scan2Cast - turn upper and/or lower intraoral scans into printable casts (bite registration kept).
+
+Install (Python 3.12 recommended):
+    pip install -r requirements.txt
+
+Run:
+    python scan2cast.py
+"""
+import functools
+import os
+import sys
+
+import numpy as np
+import pyvista as pv
+import trimesh
+from pyvistaqt import QtInteractor
+from PySide6 import QtCore, QtGui, QtWidgets
+
+import scan2cast_core as core
+
+APP_NAME = "ELGNTL Scan2Cast"
+SCAN_COLORS = {"upper": "#cfdcea", "lower": "#e6d9c0"}
+CAST_COLORS = {"upper": "#dbe8f5", "lower": "#f4ecd8"}
+OTHER = {"upper": "lower", "lower": "upper"}
+
+C_BG, C_CARD, C_LINE = "#151a23", "#1f2633", "#2c3647"
+C_TEXT, C_MUTED = "#e6ebf2", "#97a3b6"
+C_ACCENT, C_OK, C_BAD, C_WARN = "#3d8bfd", "#3ecf8e", "#ff6b6b", "#f5a524"
+
+STYLE = f"""
+QMainWindow, QWidget#side {{ background: {C_BG}; }}
+QWidget {{ color: {C_TEXT}; font-size: 10pt; }}
+QScrollArea {{ border: none; background: {C_BG}; }}
+QFrame#card {{ background: {C_CARD}; border: 1px solid {C_LINE}; border-radius: 10px; }}
+QLabel#title {{ font-size: 17pt; font-weight: 700; }}
+QLabel#subtitle, QLabel#hint {{ color: {C_MUTED}; font-size: 9pt; }}
+QLabel#step {{ font-weight: 700; font-size: 11pt; }}
+QLabel#stepnum {{ background: {C_ACCENT}; color: white; border-radius: 11px;
+                  min-width: 22px; max-width: 22px; min-height: 22px; max-height: 22px;
+                  qproperty-alignment: AlignCenter; font-weight: 700; }}
+QPushButton {{ background: #2b3446; border: 1px solid {C_LINE}; border-radius: 7px;
+               padding: 7px 10px; }}
+QPushButton:hover {{ background: #35405a; }}
+QPushButton:pressed {{ background: #232b3a; }}
+QPushButton:disabled {{ color: #5d6878; }}
+QPushButton#primary {{ background: {C_ACCENT}; border: none; color: white;
+                       font-weight: 700; font-size: 11pt; padding: 10px; }}
+QPushButton#primary:hover {{ background: #5a9dff; }}
+QPushButton#primary:disabled {{ background: #2b4a75; color: #9bb4d6; }}
+QPushButton#help {{ border-radius: 14px; min-width: 28px; max-width: 28px;
+                    min-height: 28px; max-height: 28px; padding: 0; font-weight: 700; }}
+QDoubleSpinBox {{ min-width: 90px; min-height: 26px; }}
+QCheckBox {{ spacing: 8px; }}
+QScrollBar:vertical {{ background: {C_BG}; width: 10px; margin: 0; }}
+QScrollBar::handle:vertical {{ background: {C_LINE}; border-radius: 5px; min-height: 30px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
+QDialog, QMessageBox, QProgressDialog {{ background: {C_CARD}; }}
+QToolTip {{ background: #0f131a; color: {C_TEXT}; border: 1px solid {C_LINE}; padding: 6px; }}
+QFrame#view {{ border: 1px solid {C_LINE}; border-radius: 10px; background: {C_BG}; }}
+QProgressDialog QLabel {{ min-width: 320px; }}
+QProgressBar {{ border: 1px solid {C_LINE}; border-radius: 6px; background: #151a23;
+                text-align: center; height: 20px; }}
+QProgressBar::chunk {{ background: {C_ACCENT}; border-radius: 5px; }}
+*[coach="true"], QPushButton[coach="true"], QPushButton#primary[coach="true"],
+QPushButton#help[coach="true"], QFrame#card[coach="true"], QFrame#view[coach="true"],
+QDoubleSpinBox[coach="true"], QCheckBox[coach="true"] {{ border: 2px solid {C_WARN}; border-radius: 8px; }}
+QDialog#coach {{ background: {C_CARD}; border: 2px solid {C_WARN}; border-radius: 10px; }}
+"""
+
+
+# ---------------------------------------------------------------- helpers
+
+def apply_theme(app):
+    """Dark Fusion theme, so native parts (popups, spin boxes, checkboxes) match the style sheet."""
+    app.setStyle("Fusion")
+    P = QtGui.QPalette
+    pal = P()
+    for role, color in ((P.Window, C_CARD), (P.WindowText, C_TEXT), (P.Base, "#11151c"),
+                        (P.AlternateBase, C_CARD), (P.Text, C_TEXT), (P.Button, "#2b3446"),
+                        (P.ButtonText, C_TEXT), (P.Highlight, C_ACCENT),
+                        (P.HighlightedText, "#ffffff"), (P.ToolTipBase, "#0f131a"),
+                        (P.ToolTipText, C_TEXT), (P.PlaceholderText, C_MUTED), (P.Link, C_ACCENT)):
+        pal.setColor(role, QtGui.QColor(color))
+    for role in (P.WindowText, P.Text, P.ButtonText):
+        pal.setColor(P.Disabled, role, QtGui.QColor("#5d6878"))
+    app.setPalette(pal)
+
+
+def to_pv(m):
+    faces = np.hstack([np.full((len(m.faces), 1), 3), m.faces]).ravel()
+    return pv.PolyData(np.asarray(m.vertices, dtype=float), faces)
+
+
+def open_edges_pv(m):
+    """Open (non-watertight) edges as a line set, to show the user where a cast leaks."""
+    idx = trimesh.grouping.group_rows(m.edges_sorted, require_count=1)
+    if len(idx) == 0:
+        return None
+    e = m.edges_sorted[idx]
+    lines = np.hstack([np.full((len(e), 1), 2), e]).ravel()
+    return pv.PolyData(np.asarray(m.vertices, dtype=float), lines=lines)
+
+
+def guard(fn):
+    """Show errors from a button handler in a message box instead of crashing."""
+    @functools.wraps(fn)
+    def wrapper(self, *args):
+        try:
+            fn(self)
+        except Exception as e:  # noqa: BLE001 - every error goes to the user
+            QtWidgets.QApplication.restoreOverrideCursor()
+            QtWidgets.QMessageBox.critical(self, "Error", str(e))
+    return wrapper
+
+
+def build_all(jobs, params, progress, should_stop=lambda: False):
+    """Build every cast. jobs: role -> teeth-up scan. progress(percent, text)."""
+    out, n = {}, len(jobs)
+    for i, (role, scan) in enumerate(jobs.items()):
+        def step(f, msg, i=i, role=role):
+            if should_stop():
+                raise core.Cancelled()
+            progress(int(round(100 * (i + f) / n)), f"{role.title()} arch: {msg}")
+        out[role] = core.make_cast(scan, *params, progress=step)
+    return out
+
+
+class CastWorker(QtCore.QObject):
+    progress = QtCore.Signal(int, str)
+    done = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+    cancelled = QtCore.Signal()
+
+    def __init__(self, jobs, params):
+        super().__init__()
+        self.jobs, self.params, self._stop = jobs, params, False
+
+    def stop(self):
+        self._stop = True
+
+    @QtCore.Slot()
+    def run(self):
+        try:
+            result = build_all(self.jobs, self.params, self.progress.emit, lambda: self._stop)
+        except core.Cancelled:
+            self.cancelled.emit()
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(str(e))
+        else:
+            self.done.emit(result)
+
+
+# ---------------------------------------------------------------- tutorial
+
+class Coach(QtWidgets.QDialog):
+    """Step-by-step tour: highlights one control at a time and explains it."""
+
+    def __init__(self, window, steps):
+        super().__init__(window, QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint)
+        self.setObjectName("coach")
+        self.setAttribute(QtCore.Qt.WA_StyledBackground)
+        self.window_, self.steps, self.i, self.current = window, steps, 0, None
+        self.setFixedWidth(340)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        self.counter = QtWidgets.QLabel(objectName="hint")
+        self.title = QtWidgets.QLabel(objectName="step")
+        self.body = QtWidgets.QLabel(wordWrap=True)
+        self.body.setTextFormat(QtCore.Qt.RichText)
+        row = QtWidgets.QHBoxLayout()
+        self.skip = QtWidgets.QPushButton("Skip tour")
+        self.back = QtWidgets.QPushButton("Back")
+        self.next = QtWidgets.QPushButton("Next", objectName="primary")
+        self.skip.clicked.connect(self.finish)
+        self.back.clicked.connect(lambda: self.go(self.i - 1))
+        self.next.clicked.connect(lambda: self.go(self.i + 1))
+        row.addWidget(self.skip)
+        row.addStretch(1)
+        row.addWidget(self.back)
+        row.addWidget(self.next)
+        for w in (self.counter, self.title, self.body):
+            lay.addWidget(w)
+        lay.addSpacing(6)
+        lay.addLayout(row)
+
+    def start(self):
+        self.go(0)
+        self.show()
+
+    def _mark(self, w, on):
+        if w is not None:
+            w.setProperty("coach", on)
+            w.style().unpolish(w)
+            w.style().polish(w)
+
+    def go(self, i):
+        if i >= len(self.steps):
+            self.finish()
+            return
+        self.i = max(0, i)
+        target, title, text = self.steps[self.i]
+        self._mark(self.current, False)
+        self.current = target
+        self._mark(target, True)
+        self.counter.setText(f"Step {self.i + 1} of {len(self.steps)}")
+        self.title.setText(title)
+        self.body.setText(text)
+        self.back.setEnabled(self.i > 0)
+        self.next.setText("Finish" if self.i == len(self.steps) - 1 else "Next")
+        self.adjustSize()
+        self.place(target)
+
+    def place(self, target):
+        win = self.window_.frameGeometry()
+        if target is None:
+            p = win.center() - QtCore.QPoint(self.width() // 2, self.height() // 2)
+        else:
+            tl = target.mapToGlobal(QtCore.QPoint(0, 0))
+            if target.width() > win.width() // 2:            # big area (3D view): sit inside it
+                p = tl + QtCore.QPoint(24, 24)
+            else:                                            # sidebar control: sit to its right
+                p = tl + QtCore.QPoint(target.width() + 16, 0)
+        scr = self.screen().availableGeometry()
+        p.setX(min(max(p.x(), scr.left()), scr.right() - self.width()))
+        p.setY(min(max(p.y(), scr.top()), scr.bottom() - self.height()))
+        self.move(p)
+
+    def finish(self):
+        self._mark(self.current, False)
+        self.current = None
+        QtCore.QSettings("ELGNTL", "Scan2Cast").setValue("tutorial_seen", True)
+        self.close()
+
+    def keyPressEvent(self, e):
+        if e.key() == QtCore.Qt.Key_Escape:
+            self.finish()
+        else:
+            super().keyPressEvent(e)
+
+
+# ---------------------------------------------------------------- main window
+
+class Window(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1300, 880)
+        self.raw = {}          # role -> scan exactly as exported by the scanner
+        self.paths = {}        # role -> file it came from
+        self.scans = {}        # role -> scan in the shared aligned frame (bite position)
+        self.cast_local = {}   # role -> cast with teeth up / base down (print orientation)
+        self.reports = {}      # role -> watertight report of its cast
+        self.flip_extra = False
+        self._thread = None
+        self._build_ui()
+        self.render()
+        self.refresh_status()
+
+    # ---- layout
+    def _card(self, number, title):
+        card = QtWidgets.QFrame(objectName="card")
+        lay = QtWidgets.QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 14)
+        lay.setSpacing(8)
+        head = QtWidgets.QHBoxLayout()
+        if number:
+            head.addWidget(QtWidgets.QLabel(str(number), objectName="stepnum"))
+        head.addWidget(QtWidgets.QLabel(title, objectName="step"))
+        head.addStretch(1)
+        lay.addLayout(head)
+        return card, lay
+
+    def _spin(self, lo, hi, value, tip):
+        s = QtWidgets.QDoubleSpinBox()
+        s.setRange(lo, hi)
+        s.setValue(value)
+        s.setSingleStep(0.5)
+        s.setSuffix(" mm")
+        s.setToolTip(tip)
+        return s
+
+    def _build_ui(self):
+        apply_theme(QtWidgets.QApplication.instance())
+        self.setStyleSheet(STYLE)
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        layout = QtWidgets.QHBoxLayout(central)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+
+        side = QtWidgets.QWidget(objectName="side")
+        panel = QtWidgets.QVBoxLayout(side)
+        panel.setContentsMargins(0, 0, 6, 0)
+        panel.setSpacing(10)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidget(side)
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(330)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        layout.addWidget(scroll, 0)
+
+        self.view = QtWidgets.QFrame(objectName="view")
+        vlay = QtWidgets.QVBoxLayout(self.view)
+        vlay.setContentsMargins(2, 2, 2, 2)
+        self.plotter = QtInteractor(self.view)
+        vlay.addWidget(self.plotter.interactor)
+        layout.addWidget(self.view, 1)
+
+        # header
+        head = QtWidgets.QHBoxLayout()
+        titles = QtWidgets.QVBoxLayout()
+        titles.setSpacing(0)
+        titles.addWidget(QtWidgets.QLabel("Scan2Cast", objectName="title"))
+        titles.addWidget(QtWidgets.QLabel("Intraoral scans → printable casts", objectName="subtitle"))
+        head.addLayout(titles)
+        head.addStretch(1)
+        self.b_help = QtWidgets.QPushButton("?", objectName="help")
+        self.b_help.setToolTip("Show the step-by-step tutorial again.")
+        self.b_help.clicked.connect(self.show_tutorial)
+        head.addWidget(self.b_help)
+        panel.addLayout(head)
+
+        # 1. load
+        self.card_load, lay = self._card(1, "Load scans")
+        self.b_up = QtWidgets.QPushButton("Open upper arch…")
+        self.b_up.setToolTip("Open the upper (maxillary) scan: STL, PLY, OBJ or OFF.\n"
+                             "If a matching lower scan is in the same folder, you'll be offered it too.")
+        self.b_up.clicked.connect(self.open_upper)
+        self.b_lo = QtWidgets.QPushButton("Open lower arch…")
+        self.b_lo.setToolTip("Open the lower (mandibular) scan: STL, PLY, OBJ or OFF.\n"
+                             "If a matching upper scan is in the same folder, you'll be offered it too.")
+        self.b_lo.clicked.connect(self.open_lower)
+        self.lbl_up = QtWidgets.QLabel(objectName="hint", wordWrap=True)
+        self.lbl_lo = QtWidgets.QLabel(objectName="hint", wordWrap=True)
+        for b, l in ((self.b_up, self.lbl_up), (self.b_lo, self.lbl_lo)):
+            lay.addWidget(b)
+            lay.addWidget(l)
+        row = QtWidgets.QHBoxLayout()
+        self.b_flip = QtWidgets.QPushButton("Flip up/down")
+        self.b_flip.setToolTip("Turn both arches upside down together, if the upper arch\n"
+                               "is not shown above the lower one. The bite is kept.")
+        self.b_flip.clicked.connect(self.flip_scan)
+        self.b_clear = QtWidgets.QPushButton("Clear all")
+        self.b_clear.setToolTip("Remove all scans and casts and start again.")
+        self.b_clear.clicked.connect(self.clear_all)
+        row.addWidget(self.b_flip)
+        row.addWidget(self.b_clear)
+        lay.addLayout(row)
+        panel.addWidget(self.card_load)
+
+        # 2. settings
+        self.card_set, lay = self._card(2, "Cast settings")
+        form = QtWidgets.QFormLayout()
+        form.setLabelAlignment(QtCore.Qt.AlignLeft)
+        self.base = self._spin(1, 50, 8, "How thick the flat base is, measured below the lowest\n"
+                                         "point of the scan. 8 mm is a sturdy default.")
+        self.trim = self._spin(0, 100, 0, "Cut away everything below this height above the lowest\n"
+                                          "point of the scan. 0 = no trim.")
+        self.smooth = self._spin(2, 20, 4, "How much the outline of the base wall is smoothed\n"
+                                           "(2-20 mm). Teeth and gums are never altered.")
+        form.addRow("Base thickness", self.base)
+        form.addRow("Trim height", self.trim)
+        form.addRow("Base smoothing", self.smooth)
+        lay.addLayout(form)
+        self.b_gen = QtWidgets.QPushButton("Generate casts", objectName="primary")
+        self.b_gen.setToolTip("Close each loaded scan into a solid cast with a flat base,\n"
+                              "then check that it is watertight (printable).")
+        self.b_gen.clicked.connect(self.generate)
+        lay.addWidget(self.b_gen)
+        panel.addWidget(self.card_set)
+
+        # 3. export
+        self.card_exp, lay = self._card(3, "Export")
+        self.print_cb = QtWidgets.QCheckBox("Print orientation (base flat, teeth up)")
+        self.print_cb.setChecked(True)
+        self.print_cb.setToolTip("On: each cast is saved standing on its base at height 0, ready to print.\n"
+                                 "Off: both casts are saved in the closed-bite position.")
+        self.b_save = QtWidgets.QPushButton("Export STL files…")
+        self.b_save.setToolTip("Save one STL per cast. '_upper' and '_lower' are added to the file name.")
+        self.b_save.clicked.connect(self.export)
+        lay.addWidget(self.print_cb)
+        lay.addWidget(self.b_save)
+        panel.addWidget(self.card_exp)
+
+        # view
+        self.card_view, lay = self._card(None, "View")
+        row = QtWidgets.QHBoxLayout()
+        self.show_upper = QtWidgets.QCheckBox("Upper")
+        self.show_lower = QtWidgets.QCheckBox("Lower")
+        for cb in (self.show_upper, self.show_lower):
+            cb.setChecked(True)
+            cb.setToolTip("Show or hide this arch in the 3D view. Export is not affected.")
+            cb.toggled.connect(self.change_view)
+            row.addWidget(cb)
+        self.b_reset = QtWidgets.QPushButton("Reset view")
+        self.b_reset.setToolTip("Put the camera back to the default angle.")
+        self.b_reset.clicked.connect(lambda: self.render(reset=True))
+        row.addWidget(self.b_reset)
+        lay.addLayout(row)
+        panel.addWidget(self.card_view)
+
+        # status
+        self.card_status, lay = self._card(None, "Status")
+        self.status = QtWidgets.QLabel(wordWrap=True)
+        self.status.setTextFormat(QtCore.Qt.RichText)
+        lay.addWidget(self.status)
+        panel.addWidget(self.card_status)
+        panel.addStretch(1)
+
+    # ---- tutorial
+    def tutorial_steps(self):
+        return [
+            (None, "Welcome to Scan2Cast",
+             "This short tour shows what each control does. It takes about a minute.<br><br>"
+             "Scan2Cast closes open intraoral scans into solid casts with a flat base, "
+             "keeping the bite between the upper and lower arch."),
+            (self.b_up, "Open the upper arch",
+             "Pick the upper (maxillary) scan exported by your scanner: STL, PLY, OBJ or OFF.<br><br>"
+             "If the same folder has a matching lower scan (for example <i>Smith_upper.stl</i> and "
+             "<i>Smith_lower.stl</i>), you'll be asked whether to load it too."),
+            (self.b_lo, "Open the lower arch",
+             "Same for the lower (mandibular) scan. You can make a cast from one arch or both."),
+            (self.b_flip, "Flip up/down",
+             "Both arches are turned so the upper sits above the lower. If they appear upside down, "
+             "press Flip. They turn together, so the bite is kept."),
+            (self.b_clear, "Clear all", "Removes every scan and cast so you can start a new case."),
+            (self.base, "Base thickness",
+             "How thick the flat base is, below the lowest point of the scan."),
+            (self.trim, "Trim height",
+             "Cuts away excess gum and scan material below this height (measured up from the "
+             "lowest point). Leave at 0 to keep everything."),
+            (self.smooth, "Base smoothing",
+             "Smooths the outline of the new base wall so it looks clean. Higher = rounder. "
+             "The teeth and gums from the scan are never changed."),
+            (self.b_gen, "Generate casts",
+             "Builds the casts. A progress window shows how far along it is; you can cancel it.<br><br>"
+             f"Each cast is then checked: <span style='color:{C_OK}'>✔ watertight</span> means it is "
+             f"a closed solid and ready to print. <span style='color:{C_BAD}'>✖ not watertight</span> "
+             "means it has gaps (shown as red lines in the 3D view)."),
+            (self.print_cb, "Print orientation",
+             "On: each cast stands on its base, ready for your slicer.<br>"
+             "Off: casts are saved in the closed-bite position, for articulating or checking the bite."),
+            (self.b_save, "Export",
+             "Saves one STL per cast. Pick a name like <i>Smith.stl</i> and you get "
+             "<i>Smith_upper.stl</i> and <i>Smith_lower.stl</i>."),
+            (self.card_view, "View",
+             "Show or hide each arch, or reset the camera. This only affects what you see."),
+            (self.view, "3D view",
+             "Left-drag to rotate, right-drag or scroll to zoom, middle-drag (or Shift + left-drag) "
+             "to move.<br><br>Scans are shown in grey-blue and beige; finished casts are lighter."),
+            (self.card_status, "Status",
+             "Shows what is loaded, the result of the watertight check, size and volume of each cast, "
+             "and any warnings."),
+            (self.b_help, "Help", "Press <b>?</b> any time to see this tour again. Hover over any "
+                                  "control for a short note on what it does."),
+        ]
+
+    def show_tutorial(self):
+        if getattr(self, "coach", None) is not None:
+            self.coach.finish()
+        self.coach = Coach(self, self.tutorial_steps())
+        self.coach.start()
+
+    def maybe_show_tutorial(self):
+        if not QtCore.QSettings("ELGNTL", "Scan2Cast").value("tutorial_seen", False, type=bool):
+            self.show_tutorial()
+
+    # ---- viewer
+    def render(self, reset=True):
+        visible = {"upper": self.show_upper.isChecked(), "lower": self.show_lower.isChecked()}
+        self.plotter.clear()
+        self.plotter.set_background("#10141c", top="#2a3446")
+        shown = 0
+        for role in ("lower", "upper"):
+            if not visible[role]:
+                continue
+            if role in self.cast_local:
+                m, color = self.cast_in_bite(role), CAST_COLORS[role]
+            elif role in self.scans:
+                m, color = self.scans[role], SCAN_COLORS[role]
+            else:
+                continue
+            shown += 1
+            self.plotter.add_mesh(
+                to_pv(m), color=color, smooth_shading=True, split_sharp_edges=True,
+                ambient=0.25, diffuse=0.8, specular=0.35, specular_power=25)
+            if role in self.reports and not self.reports[role]["watertight"]:
+                edges = open_edges_pv(m)
+                if edges is not None:
+                    self.plotter.add_mesh(edges, color=C_BAD, line_width=4)
+        if not shown:
+            self.plotter.add_text("Open a scan to begin", position="upper_left",
+                                  font_size=12, color=C_MUTED)
+        try:
+            self.plotter.enable_lightkit()
+        except Exception:  # noqa: BLE001 - lighting is cosmetic
+            pass
+        try:
+            self.plotter.add_axes(color=C_MUTED)
+        except Exception:  # noqa: BLE001
+            pass
+        if reset and shown:
+            self.plotter.view_isometric()
+            self.plotter.reset_camera()
+
+    def cast_in_bite(self, role):
+        c = self.cast_local[role]
+        return core.flip(c) if role == "upper" else c
+
+    # ---- status
+    def refresh_status(self, extra=""):
+        for role, lbl in (("upper", self.lbl_up), ("lower", self.lbl_lo)):
+            if role in self.scans:
+                name = os.path.basename(self.paths.get(role, ""))
+                lbl.setText(f"<span style='color:{C_OK}'>●</span> {name} · "
+                            f"{len(self.scans[role].faces):,} faces")
+            else:
+                lbl.setText(f"<span style='color:{C_MUTED}'>○ not loaded</span>")
+        has = bool(self.scans)
+        self.b_gen.setEnabled(has and self._thread is None)
+        self.b_save.setEnabled(bool(self.cast_local) and self._thread is None)
+        self.b_flip.setEnabled(has)
+        self.b_clear.setEnabled(has)
+
+        lines = []
+        if not has:
+            lines.append("Open the upper and/or lower scan to begin.")
+        elif len(self.scans) == 2:
+            d = self.scans["upper"].vertices.mean(0) - self.scans["lower"].vertices.mean(0)
+            if np.linalg.norm(d[:2]) > 15:
+                lines.append(f"<span style='color:{C_WARN}'>⚠ The two arches do not seem to share "
+                             "a coordinate system. Export both from the same scanner case without "
+                             "moving them.</span>")
+            else:
+                lines.append("Bite registration kept (both arches share one frame).")
+        if has and not self.cast_local:
+            lines.append("If the upper arch is not above the lower one, press Flip.")
+        for role in ("upper", "lower"):
+            if role not in self.cast_local:
+                continue
+            c, r = self.cast_local[role], self.reports[role]
+            if r["watertight"]:
+                badge = f"<span style='color:{C_OK}'>✔ watertight</span>"
+                if r["repaired"]:
+                    badge += " (auto-repaired)"
+                size = " × ".join(f"{x:.1f}" for x in c.extents)
+                lines.append(f"<b>{role.title()} cast</b>: {badge}<br>"
+                             f"{r['volume']:,.0f} mm³ · {size} mm")
+            else:
+                lines.append(f"<b>{role.title()} cast</b>: <span style='color:{C_BAD}'>✖ not "
+                             f"watertight</span> ({r['open_edges']} open edges, shown in red). "
+                             "Try more smoothing, a different trim height, or repair the scan.")
+        if extra:
+            lines.append(extra)
+        self.status.setText("<br><br>".join(lines))
+
+    # ---- loading: one shared transform keeps the bite registration
+    def refresh_frame(self):
+        self.scans = core.align(self.raw, self.flip_extra)
+        self.cast_local, self.reports = {}, {}
+
+    def load_files(self, files):
+        """files: role -> path. Loads them, then re-aligns everything once."""
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            for role, path in files.items():
+                self.status.setText(f"Loading {os.path.basename(path)}…")
+                QtWidgets.QApplication.processEvents()
+                self.raw[role] = core.load_raw(path)
+                self.paths[role] = path
+            self.flip_extra = False
+            self.refresh_frame()
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.render()
+        self.refresh_status()
+
+    def offer_opposing(self, role, path):
+        """If the other arch isn't loaded yet and a matching file sits next to this one, offer it."""
+        other = OTHER[role]
+        if other in self.raw:
+            return None
+        found = core.find_opposing(path)
+        if not found:
+            return None
+        if len(found) == 1:
+            name = os.path.basename(found[0])
+            ans = QtWidgets.QMessageBox.question(
+                self, "Matching scan found",
+                f"Found what looks like the {other} arch in the same folder:\n\n{name}\n\n"
+                f"Load it as the {other} arch too?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.Yes)
+            return found[0] if ans == QtWidgets.QMessageBox.Yes else None
+        names = [os.path.basename(p) for p in found]
+        name, ok = QtWidgets.QInputDialog.getItem(
+            self, "Matching scans found",
+            f"Several files look like the {other} arch. Load one of them too?", names, 0, False)
+        return found[names.index(name)] if ok else None
+
+    def load_role(self, role):
+        start = os.path.dirname(self.paths[OTHER[role]]) if OTHER[role] in self.paths else ""
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, f"Open {role} arch", start, "Meshes (*.stl *.ply *.obj *.off)")
+        if not path:
+            return
+        files = {role: path}
+        partner = self.offer_opposing(role, path)
+        if partner:
+            files[OTHER[role]] = partner
+        self.load_files(files)
+
+    @guard
+    def open_upper(self):
+        self.load_role("upper")
+
+    @guard
+    def open_lower(self):
+        self.load_role("lower")
+
+    @guard
+    def clear_all(self):
+        self.raw, self.paths, self.scans, self.cast_local, self.reports = {}, {}, {}, {}, {}
+        self.flip_extra = False
+        self.render()
+        self.refresh_status()
+
+    @guard
+    def flip_scan(self):
+        if not self.raw:
+            return
+        self.flip_extra = not self.flip_extra
+        self.refresh_frame()
+        self.render()
+        self.refresh_status()
+
+    @guard
+    def change_view(self):
+        self.render(reset=False)
+
+    # ---- casting (in a background thread, with a progress window)
+    def params(self):
+        return self.base.value(), self.trim.value(), self.smooth.value()
+
+    def jobs(self):
+        # work in a teeth-up frame for both arches
+        return {role: (core.flip(m) if role == "upper" else m.copy())
+                for role, m in self.scans.items()}
+
+    @guard
+    def generate(self):
+        if not self.scans:
+            raise ValueError("Open a scan first.")
+        if self._thread is not None:
+            return
+        self.cast_local, self.reports = {}, {}
+
+        self.progress = QtWidgets.QProgressDialog("Starting…", "Cancel", 0, 100, self)
+        self.progress.setWindowTitle("Generating casts")
+        self.progress.setWindowModality(QtCore.Qt.WindowModal)
+        self.progress.setMinimumDuration(0)
+        self.progress.setAutoClose(False)
+        self.progress.setAutoReset(False)
+        self.progress.setValue(0)
+
+        self._thread = QtCore.QThread(self)
+        self._worker = CastWorker(self.jobs(), self.params())
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(self._on_progress)
+        self._worker.done.connect(self._on_done)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.cancelled.connect(self._on_cancelled)
+        # Call stop() from this (GUI) thread: a queued signal to the worker would only be
+        # delivered after the build finished, because the worker thread is busy building.
+        self.progress.canceled.connect(self._cancel_build)
+        for sig in (self._worker.done, self._worker.failed, self._worker.cancelled):
+            sig.connect(self._thread.quit)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._thread_finished)
+        self.refresh_status()
+        self._thread.start()
+
+    def _cancel_build(self):
+        if self._thread is not None:
+            self._worker.stop()
+
+    def _on_progress(self, pct, text):
+        # label first: setValue() on a modal dialog processes queued updates, which may be newer
+        if pct >= self.progress.value():
+            self.progress.setLabelText(text)
+            self.progress.setValue(pct)
+
+    def _thread_finished(self):
+        self._thread.deleteLater()
+        self._thread = None
+        self.progress.close()
+        self.refresh_status(getattr(self, "_extra", ""))
+        self._extra = ""
+
+    def _on_done(self, result):
+        self.apply_result(result)
+
+    def apply_result(self, result):
+        self.cast_local = {r: v[0] for r, v in result.items()}
+        self.reports = {r: v[1] for r, v in result.items()}
+        self.render()
+        self._extra = ""
+        self.refresh_status()
+
+    def _on_failed(self, msg):
+        self._extra = f"<span style='color:{C_BAD}'>Cast generation failed.</span>"
+        QtWidgets.QMessageBox.critical(self, "Error", msg)
+
+    def _on_cancelled(self):
+        self._extra = "Cast generation cancelled."
+
+    # ---- export
+    @guard
+    def export(self):
+        if not self.cast_local:
+            raise ValueError("Generate the cast(s) first.")
+        leaky = [r for r in self.cast_local if not self.reports[r]["watertight"]]
+        if leaky:
+            ans = QtWidgets.QMessageBox.warning(
+                self, "Not watertight",
+                f"The {' and '.join(leaky)} cast is not watertight, so it may fail to slice or "
+                "print correctly.\n\nExport anyway?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if ans != QtWidgets.QMessageBox.Yes:
+                return
+        first = next(iter(self.paths.values()), "")
+        suggestion = os.path.join(os.path.dirname(first), "case.stl") if first else "case.stl"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export - the arch name is added to the file name", suggestion, "STL (*.stl)")
+        if not path:
+            return
+        base = path[:-4] if path.lower().endswith(".stl") else path
+        saved = []
+        for role, local in self.cast_local.items():
+            if self.print_cb.isChecked():
+                out = local.copy()
+                out.apply_translation([0, 0, -out.bounds[0, 2]])   # base on z = 0
+            else:
+                out = self.cast_in_bite(role)                       # closed-bite position
+            fn = f"{base}_{role}.stl"
+            out.export(fn)
+            saved.append(os.path.basename(fn))
+        self.refresh_status(f"<span style='color:{C_OK}'>Saved:</span> " + ", ".join(saved))
+
+    def closeEvent(self, e):
+        if self._thread is not None:
+            self._worker.stop()
+            self._thread.quit()
+            self._thread.wait(5000)
+        if getattr(self, "coach", None) is not None:
+            self.coach.close()
+        self.plotter.close()
+        super().closeEvent(e)
+
+
+def main():
+    QtCore.QCoreApplication.setOrganizationName("ELGNTL")
+    QtCore.QCoreApplication.setApplicationName("Scan2Cast")
+    app = QtWidgets.QApplication(sys.argv)
+    w = Window()
+    w.show()
+    QtCore.QTimer.singleShot(400, w.maybe_show_tutorial)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
