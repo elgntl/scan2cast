@@ -374,7 +374,7 @@ class Window(QtWidgets.QMainWindow):
         # 3. export
         self.card_exp, lay = self._card(3, "Export")
         self.print_cb = QtWidgets.QCheckBox("Print orientation (base flat, teeth up)")
-        self.print_cb.setChecked(True)
+        self.print_cb.setChecked(False)
         self.print_cb.setToolTip("On: each cast is saved standing on its base at height 0, ready to print.\n"
                                  "Off: both casts are saved in the closed-bite position.")
         self.b_save = QtWidgets.QPushButton("Export STL files…")
