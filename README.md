@@ -130,11 +130,6 @@ Pinned versions are in [`requirements.txt`](requirements.txt).
 | [PySide6](https://doc.qt.io/qtforpython-6/) | The app window (Qt) |
 | [pyvista](https://pyvista.org), [pyvistaqt](https://qtdocs.pyvista.org), [vtk](https://vtk.org) | The 3D view |
 
-Development only, in [`requirements-dev.txt`](requirements-dev.txt):
-
-| Package | Used for |
-|---|---|
-| pyinstaller | Building the standalone Windows app |
 
 ## Disclaimer
 
