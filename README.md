@@ -20,8 +20,8 @@ Open the upper and/or lower arch scan, press **Generate casts** and export water
   - Any remaining gaps are shown as red lines, and you're warned before exporting.
 - **Progress window.** Shows the percentage and current step while the casts are built, with a Cancel button.
 - **Built-in tutorial.** A guided tour explains every control the first time you open the app. Press **?** to see it again, or hover over any control for a short note.
-  <br><img src="docs/tutorial.png" alt="The built-in tutorial highlighting the Generate casts button" width="640">
 - **Two export orientations:** print-ready (base flat on the build plate, teeth up) or the closed-bite position.
+  <br><img src="docs/screenshot2.png" alt="the final cast made by the software" width="640">
 
 ## Install
 
