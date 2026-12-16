@@ -398,6 +398,252 @@ def orient_faces(mesh):
     }
 
 
+# ---------------------------------------------------------------- hollow casts
+
+def _loops(m):
+    """Every closed boundary loop of a mesh, as point arrays (no repeated end point)."""
+    out = m.outline()
+    return [l[:-1] for l in out.discrete if len(l) > 3] if out is not None else []
+
+
+def weld(mesh, tol=1e-3):
+    """Merge points closer than tol mm (default 1 micron) into one, and drop the triangles
+    that collapse. STL files store low-precision numbers, so such near-twin points would be
+    merged anyway when the file is read, tearing the surface in the slicer. In place."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    V = np.asarray(mesh.vertices)
+    pairs = cKDTree(V).query_pairs(tol, output_type="ndarray")
+    if len(pairs) == 0:
+        return mesh
+    G = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(V), len(V)))
+    _, group = connected_components(G, directed=False)
+    first = np.full(group.max() + 1, -1)
+    first[group[::-1]] = np.arange(len(V))[::-1]       # lowest point index in each group
+    F = first[group][np.asarray(mesh.faces)]
+    ok = (F[:, 0] != F[:, 1]) & (F[:, 1] != F[:, 2]) & (F[:, 0] != F[:, 2])
+    F = F[ok]
+    # two triangles collapsed onto the same three points form a zero-thickness fin: drop both
+    key = np.sort(F, axis=1)
+    _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    F = F[cnt[inv.ravel()] == 1]
+    mesh.faces = F
+    mesh.remove_unreferenced_vertices()
+    return mesh
+
+
+def _signed_area(loop):
+    x, y = loop[:, 0], loop[:, 1]
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y))
+
+
+def _stitch(outer, inner):
+    """Triangles joining two roughly parallel closed loops (a flat band between them).
+    Walks along both loops together, always taking the shorter link, so tiny or uneven
+    segments don't matter. Vertices: outer first, then inner."""
+    if (_signed_area(outer) > 0) != (_signed_area(inner) > 0):
+        inner = inner[::-1]
+    start = int(np.argmin(np.linalg.norm(inner[:, :2] - outer[0, :2], axis=1)))
+    inner = np.roll(inner, -start, axis=0)
+    n, m = len(outer), len(inner)
+    faces, i, j = [], 0, 0
+    while i < n or j < m:
+        a, b = outer[i % n, :2], inner[j % m, :2]
+        go_outer = j >= m or (i < n and np.sum((outer[(i + 1) % n, :2] - b) ** 2)
+                                <= np.sum((inner[(j + 1) % m, :2] - a) ** 2))
+        if go_outer:
+            faces.append([i % n, (i + 1) % n, n + j % m])
+            i += 1
+        else:
+            faces.append([i % n, n + (j + 1) % m, n + j % m])
+            j += 1
+    return np.vstack([outer, inner]), np.array(faces)
+
+
+ROUND_GAP_MM = 1.0   # mm a new area must be away from the hollow to be judged on its own
+ROUND_STEPS_MM = (2.5, 2.0, 1.5, 1.0, 0.5)   # smaller balls tried for narrower parts
+
+
+def _round_inside(room, r_max, h, k_base, report=lambda f, msg: None):
+    """Round the hollow (room > 0) like balls rolled around inside it, up to r_max mm.
+
+    Each part of the hollow gets the biggest ball that fits there: first r_max, then smaller
+    balls for narrower parts (such as the front of an arch). A smaller ball would also creep
+    back into the dents the teeth leave, so a newly reached area is only added if it goes down
+    to the open bottom (grid layers below k_base), like the front of an arch does; dents and
+    strips hanging from the roof stay filled. They are judged by their parts at least 1 mm
+    from the hollow found so far (so a thin strip can't link them up), then grown back by 1 mm.
+
+    This runs on a grid twice as coarse (the balls are at least 0.5 mm; 8x fewer cubes, much
+    faster). The result is scaled back up, and still capped by the fine room field.
+    Returns a new room field; the hollow only shrinks, so walls never get thinner.
+    """
+    from scipy.ndimage import distance_transform_edt, gaussian_filter, label, zoom
+    if r_max <= 0:
+        return room
+    fine_room, fine_shape = room, room.shape
+    room = room[::2, ::2, ::2]
+    h, k_base = 2 * h, max(1, k_base // 2)
+    hollow = room > 0
+    radii = [r_max] + [r for r in ROUND_STEPS_MM if r < r_max]
+    gap = ROUND_GAP_MM
+    kept = np.zeros_like(hollow)
+    rejected = np.zeros_like(hollow)               # turned down for a bigger ball: stays out
+    for k, r in enumerate(radii):
+        centre = room > r                          # where a ball of radius r fits
+        if not centre.any():
+            continue
+        report(0.4 + 0.15 * k / len(radii), f"Rounding the inside ({r:g} mm)")
+        reached = (distance_transform_edt(~centre, sampling=h) - 0.5 * h < r) & hollow
+        new = reached & ~kept & ~rejected
+        if kept.any() and new.any():
+            seed = new & (distance_transform_edt(~kept, sampling=h) > gap)
+            parts, n = label(seed)
+            to_bottom = np.zeros(n + 1, dtype=bool)
+            to_bottom[np.unique(parts[:k_base])] = True
+            to_bottom[0] = False
+            seed = to_bottom[parts]
+            accepted = new & (distance_transform_edt(~seed, sampling=h) <= gap + h) if seed.any() \
+                else np.zeros_like(new)
+            rejected |= new & ~accepted
+            new = accepted
+        kept |= new
+    if not kept.any():                             # too narrow even for the smallest ball
+        return fine_room
+    edge = np.where(kept, distance_transform_edt(kept, sampling=h) - 0.5 * h,
+                    0.5 * h - distance_transform_edt(~kept, sampling=h))
+    edge = gaussian_filter(edge.astype(np.float32), 1.0)
+    edge = zoom(edge, [f / c for f, c in zip(fine_shape, edge.shape)], order=1, grid_mode=False)
+    edge = gaussian_filter(edge[:fine_shape[0], :fine_shape[1], :fine_shape[2]], 1.0)  # no kinks
+    return np.minimum(fine_room, edge)             # never more hollow than the wall allows
+
+
+def hollow_out(solid, wall_mm, inner_smooth_mm=3.0, progress=None):
+    """Turn a solid cast into a shell with walls wall_mm thick, open underneath.
+
+    The outside stays exactly as it was. The inside surface is built from a 3D grid: the
+    cast is filled into small cubes, each cube's depth below the outside is measured, and
+    the inside surface is drawn where that depth equals the wall thickness, so the wall
+    can't fold through itself. Raises ValueError if the wall leaves no room for a hollow.
+
+    inner_smooth_mm rounds the inside like a ball of that radius rolled around in the hollow:
+    bumps and grooves smaller than the ball (the teeth) are filled in, so the inside doesn't
+    copy them. The wall only gets thicker where that happens, never thinner. 0 = no rounding.
+    """
+    import pyvista as pv
+    from scipy.ndimage import distance_transform_edt, gaussian_filter
+    from vtkmodules.vtkImagingStencil import vtkImageStencilToImage, vtkPolyDataToImageStencil
+
+    def report(f, msg):
+        if progress is not None:
+            progress(f, msg)
+
+    V, F = np.asarray(solid.vertices), np.asarray(solid.faces)
+    z_base = float(V[:, 2].min())
+    too_thick = ValueError(f"Wall thickness {wall_mm:g} mm is too thick for this cast: no room "
+                           "is left for a hollow inside. Use a thinner wall or a thicker base.")
+
+    # 1. fill the cast into a grid of cubes; extend it below the base, so the hollow is
+    #    measured from the side walls only and comes out open underneath
+    report(0.05, "Filling the cast into a 3D grid")
+    h = float(np.clip(wall_mm / 8.0, 0.15, 0.3))
+    lo = V.min(0) - 2 * h
+    hi = V.max(0) + 2 * h
+    # half a cube off the base plane, so no grid layer lies exactly on the cut made below
+    lo[2] = z_base - (np.ceil(wall_mm / h) + 4.5) * h
+    dims = (np.ceil((hi - lo) / h).astype(int) + 1)
+    stencil = vtkPolyDataToImageStencil()
+    stencil.SetInputData(pv.wrap(solid))
+    stencil.SetOutputOrigin(*lo)
+    stencil.SetOutputSpacing(h, h, h)
+    stencil.SetOutputWholeExtent(0, dims[0] - 1, 0, dims[1] - 1, 0, dims[2] - 1)
+    to_image = vtkImageStencilToImage()
+    to_image.SetInputConnection(stencil.GetOutputPort())
+    to_image.SetInsideValue(1)
+    to_image.SetOutsideValue(0)
+    to_image.SetOutputScalarTypeToUnsignedChar()
+    to_image.Update()
+    grid = pv.wrap(to_image.GetOutput())
+    inside = np.asarray(grid.point_data.active_scalars).reshape(dims[::-1]).astype(bool)
+    zs = lo[2] + h * np.arange(dims[2])
+    k_base = int(np.searchsorted(zs, z_base + 0.5 * h))
+    inside[:k_base] = inside[k_base]
+
+    # 2. depth of every cube below the outside surface, measured from both sides of the
+    #    surface so it lies between grid points instead of snapping to them (no steps)
+    report(0.3, "Measuring the wall")
+    depth = np.where(inside,
+                     distance_transform_edt(inside, sampling=h) - 0.5 * h,
+                     0.5 * h - distance_transform_edt(~inside, sampling=h)).astype(np.float32)
+    depth = gaussian_filter(depth, 1.0)
+    margin = 0.05                                   # keeps the final smoothing from thinning the wall
+    room = depth - (wall_mm + margin)               # > 0: may be hollow
+
+    # 2b. round the inside with the biggest ball that fits each part of the hollow
+    room = _round_inside(room, float(inner_smooth_mm or 0), h, k_base, report)
+
+    # 3. the inside surface: the edge of the hollow, then smoothed without shrinking
+    report(0.6, "Drawing the inside surface")
+    grid = pv.ImageData(dimensions=dims, spacing=(h, h, h), origin=lo)
+    grid.point_data["room"] = room.ravel()
+    surf = grid.contour([0.0], scalars="room", method="flying_edges").triangulate().clean()
+    if surf.n_cells == 0:
+        raise too_thick
+    surf = surf.smooth_taubin(n_iter=60, pass_band=0.02, boundary_smoothing=False,
+                              non_manifold_smoothing=True, normalize_coordinates=True)
+    inner = trimesh.Trimesh(np.asarray(surf.points, dtype=np.float64),
+                            np.asarray(surf.faces).reshape(-1, 4)[:, 1:], process=True)
+    # keep only the hollow(s) that open at the bottom; closed bubbles stay solid
+    n, label = face_pieces(inner.faces)
+    low = np.full(n, np.inf)
+    np.minimum.at(low, label, inner.vertices[inner.faces[:, 0], 2])
+    reach = low < z_base
+    if not reach.any():
+        raise too_thick
+    inner.update_faces(reach[label])
+    inner.remove_unreferenced_vertices()
+
+    # 4. cut both surfaces at the base: the bottom becomes a flat ring the width of the wall
+    report(0.8, "Opening the bottom")
+    inner = inner.slice_plane([0, 0, z_base], [0, 0, 1], cap=False)
+    if inner is None or len(inner.faces) == 0:
+        raise too_thick
+    iv = inner.vertices.copy()
+    iv[np.abs(iv[:, 2] - z_base) < 1e-6, 2] = z_base
+    inner.vertices = iv
+    inner.merge_vertices()          # the cut leaves a copy of each new point per triangle
+    weld(inner)                     # and some points only a fraction of a micron apart
+    iv = inner.vertices.copy()      # welding may keep a twin just above the base: put it back
+    iv[np.abs(iv[:, 2] - z_base) < 2e-3, 2] = z_base
+    inner.vertices = iv
+    holes = [l for l in _loops(inner) if np.allclose(l[:, 2], z_base)]
+
+    outer = solid.copy()
+    on_base = np.all(np.abs(V[F][:, :, 2] - z_base) < 1e-9, axis=1)
+    outer.update_faces(~on_base)
+    outer.remove_unreferenced_vertices()
+    rims = sorted(_loops(outer), key=len, reverse=True)
+    if not rims or not holes:
+        raise too_thick
+    rim = rims[0]
+    if len(holes) == 1:
+        pts, tri = _stitch(rim, holes[0])
+    else:                                       # several hollows: triangulate the ring with holes
+        pts = np.vstack([rim] + holes)
+        ends = np.cumsum([len(rim)] + [len(l) for l in holes]).astype(np.uint32)
+        tri = earcut.triangulate_float64(np.ascontiguousarray(pts[:, :2], dtype=np.float64), ends)
+    pts = pts.copy()
+    pts[:, 2] = z_base
+    ring = trimesh.Trimesh(pts, np.asarray(tri).reshape(-1, 3), process=False)
+
+    # 5. one closed shell, every triangle facing out
+    report(0.95, "Joining the shell")
+    shell = trimesh.util.concatenate([outer, inner, ring])
+    shell.merge_vertices()
+    return weld(shell)
+
+
 # ---------------------------------------------------------------- printability
 
 def check_cast(mesh):
@@ -424,14 +670,29 @@ def repair_cast(mesh):
     return m
 
 
-def make_cast(scan, base_mm, trim_mm, smooth_mm, progress=None):
+def make_cast(scan, base_mm, trim_mm, smooth_mm, hollow_mm=0, inner_smooth_mm=3.0, progress=None):
     """build_cast + watertight check, with one automatic repair attempt.
-    Returns (solid, report); report['repaired'] says whether a repair was needed."""
-    solid, report = build_cast(scan, base_mm, trim_mm, smooth_mm, progress, with_report=True)
+    hollow_mm > 0 makes a hollow cast with walls that thick, open underneath;
+    inner_smooth_mm rounds its inside (see hollow_out).
+    Returns (solid, report); report['repaired'] says whether a repair was needed.
+    report['hollow'] says whether the cast is hollow."""
+    if hollow_mm and hollow_mm > 0:
+        def part(lo, hi):
+            if progress is None:
+                return None
+            return lambda f, msg: progress(lo + (hi - lo) * f, "Solid cast ready" if msg == "Done" else msg)
+        solid, report = build_cast(scan, base_mm, trim_mm, smooth_mm, part(0, 0.4), with_report=True)
+        solid = hollow_out(solid, hollow_mm, inner_smooth_mm, part(0.4, 0.95))
+        report = orient_faces(solid)
+        if progress is not None:
+            progress(1.0, "Done")
+    else:
+        solid, report = build_cast(scan, base_mm, trim_mm, smooth_mm, progress, with_report=True)
     report["repaired"] = False
     if not (report["watertight"] and report["winding_ok"]):
         fixed = repair_cast(solid)
         fixed_report = check_cast(fixed)
         if fixed_report["watertight"]:
             solid, report = fixed, dict(fixed_report, repaired=True)
+    report["hollow"] = bool(hollow_mm and hollow_mm > 0)
     return solid, report

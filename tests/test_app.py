@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 import scan2cast as app
@@ -96,3 +97,60 @@ def test_both_jaws_are_read_at_the_same_time(window, monkeypatch):
     assert set(window.raw) == {"upper", "lower"}
     assert len(set(seen.values())) == 2                       # two different threads
     assert took < 0.75, f"took {took:.2f} s: files were read one after the other"
+
+
+# ---------------------------------------------------------------- hollow casts
+
+def test_wall_thickness_only_counts_when_hollow_is_ticked(window):
+    window.hollow_cb.setChecked(False)
+    assert window.params()[3] == 0
+    assert not window.wall.isEnabled()
+    window.hollow_cb.setChecked(True)
+    window.wall.setValue(2.5)
+    assert window.wall.isEnabled()
+    assert window.params()[3] == 2.5
+
+
+def test_ticking_hollow_makes_generate_build_again(window):
+    _generate_and_wait(window)
+    window.hollow_cb.setChecked(True)
+    window.generate()
+    assert window._thread is not None
+
+
+def test_status_says_which_casts_are_hollow(window):
+    window.hollow_cb.setChecked(True)
+    window.wall.setValue(2.0)
+    _generate_and_wait(window)
+    assert window.reports["lower"]["watertight"]
+    assert "hollow" in window.status.text()
+
+
+def test_there_is_no_resin_section_or_resin_numbers(window):
+    window.hollow_cb.setChecked(True)
+    _generate_and_wait(window)
+    assert not hasattr(window, "card_resin")
+    text = window.status.text()
+    assert "mL" not in text and "less resin" not in text and "mm³" not in text
+
+
+def test_look_underneath_turns_the_camera_to_the_other_side(window):
+    window.render(reset=True)
+    cam = window.plotter.camera
+    before, focus = np.array(cam.position), np.array(cam.focal_point)
+    window.b_under.click()
+    after = np.array(window.plotter.camera.position)
+    assert np.allclose(after - focus, -(before - focus), atol=1e-6)
+
+
+def test_inside_smoothing_setting(window):
+    assert window.inner_smooth.value() == 3.0
+    assert not window.inner_smooth.isEnabled()
+    window.hollow_cb.setChecked(True)
+    assert window.inner_smooth.isEnabled()
+    window.inner_smooth.setValue(4.5)
+    assert window.params()[4] == 4.5
+    _generate_and_wait(window)
+    window.inner_smooth.setValue(1.0)
+    window.generate()
+    assert window._thread is not None             # a changed setting builds again

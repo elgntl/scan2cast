@@ -21,6 +21,7 @@ Open the upper and/or lower arch scan, press **Generate casts** and export water
 - **Fast, uses your whole processor.** At start it detects how many threads your CPU has and uses all of them. Both arches are built at the same time. Two scan-sized arches (about 400,000 triangles each) take about 2 seconds on a 6-core/12-thread CPU. Pressing **Generate casts** again without changing anything is instant.
 - **Progress window.** Shows the percentage and current step while the casts are built, with a Cancel button.
 - **Built-in tutorial.** A guided tour explains every control the first time you open the app. Press **?** to see it again, or hover over any control for a short note.
+- **Hollow casts that save resin.** Tick **Hollow cast** to get a shell with even walls (1.5–5 mm, default 2 mm), open underneath. The outside stays exactly the same.
 - **Two export orientations:** print-ready (base flat on the build plate, teeth up) or the closed-bite position.
   <br><img src="docs/screenshot2.png" alt="the final cast made by the software" width="640">
 
@@ -62,6 +63,9 @@ python scan2cast.py
 | **Base thickness** | How thick the flat base is, measured below the lowest point of the scan. | 8 mm |
 | **Trim height** | Cuts away scan material below this height, measured up from the lowest point. 0 means no trim. | 0 mm |
 | **Base smoothing** | How smooth and rounded the outline of the base wall is, from 2 to 20 mm. It only affects the new base, never the teeth. | 4 mm |
+| **Hollow cast** | On: each cast is a shell, open underneath, that prints with much less resin. Off: solid casts. | Off |
+| **Wall thickness** | How thick the walls of a hollow cast are, from 1.5 to 5 mm. Thinner saves more resin. | 2 mm |
+| **Max inside smoothing** | The most the inside of a hollow cast is rounded, from 0 to 6 mm, like a ball of that size rolled around inside it. The inside stops copying the teeth. Narrow parts, such as the front of the arch, automatically use a smaller ball so the hollow continues all the way round. The wall only gets thicker where it rounds, never thinner. 0 = an even wall that follows the teeth. | 3 mm |
 | **Print orientation** | On: each cast stands on its base at height 0, ready to print. Off: both casts stay in the closed-bite position. | Off |
 
 ### File names that are matched automatically
@@ -83,6 +87,11 @@ The rest of the name has to match, so `Smith_upper.stl` is never paired with `Jo
 | Rotate | Left-drag |
 | Zoom | Scroll, or right-drag |
 | Move | Middle-drag, or Shift + left-drag |
+| See the other side (e.g. inside a hollow cast) | **Look underneath** button |
+
+### Printing hollow casts
+
+A hollow cast printed flat on the build plate traps liquid resin inside. After printing, drain it and rinse the inside well before curing.
 
 ## Build a standalone Windows app
 
@@ -104,6 +113,7 @@ The app is created in `dist\Scan2Cast\Scan2Cast.exe`. Zip the whole `dist\Scan2C
 | Cast is ✖ not watertight | Try a different **Base smoothing** or **Trim height**. The gaps are shown in red. If it persists, repair the scan in your scanner software or in Meshmixer and try again. |
 | The two arches are far apart, or a warning says they don't share a coordinate system | Export both arches from the same scanner case without moving them, so they keep their bite position. |
 | Upper arch is shown below the lower one | Press **Flip up/down**. |
+| "Wall thickness … is too thick for this cast" | The cast is too thin to hold a hollow with that wall. Use a thinner wall or a thicker base. |
 
 ## How it works
 
@@ -112,7 +122,8 @@ The app is created in `dist\Scan2Cast\Scan2Cast.exe`. Zip the whole `dist\Scan2C
 3. **Build the cast:** working with the teeth facing up, the scan's open edge is found.
    - A wall is built from that edge downwards, through gradually smoothed and evenly resampled rings, to a flat, triangulated base.
    - Small holes inside the scan are filled.
-4. **Check:** each cast is tested for watertightness, consistent face orientation and positive volume, and repaired automatically if needed.
+4. **Hollow (optional):** the outside surface is kept as it is. The cast is filled into a fine 3D grid (cubes of about 0.25 mm). Each cube's depth below the outside is measured, and the inside surface is drawn where that depth equals the wall thickness, so the wall can't fold through itself. **Max inside smoothing** then keeps only the part of the hollow a ball of that radius can reach, which rounds off the bumps the teeth would leave. Where the hollow is too narrow for that ball, smaller balls (2.5 mm down to 0.5 mm) are tried. A newly reached area is only added if it continues down to the open bottom, like the front of an arch; dents hanging from the roof stay filled. Finally the inside surface is smoothed without shrinking it, which removes the steps of the grid. Both surfaces are cut at the base and joined by a flat ring, which leaves the cast open underneath. Points closer than 1 micron are welded, so the shell stays watertight after it is saved as STL.
+5. **Check:** each cast is tested for watertightness, consistent face orientation and positive volume, and repaired automatically if needed.
 
 The geometry code is in `scan2cast_core.py`, with no GUI code. The app window is in `scan2cast.py`.
 

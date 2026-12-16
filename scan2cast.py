@@ -449,8 +449,28 @@ class Window(QtWidgets.QMainWindow):
         form.addRow("Trim height", self.trim)
         form.addRow("Base smoothing", self.smooth)
         lay.addLayout(form)
+        self.hollow_cb = QtWidgets.QCheckBox("Hollow cast (saves resin)")
+        self.hollow_cb.setToolTip("On: each cast is a shell with walls of the thickness below,\n"
+                                  "open underneath. The outside stays exactly the same.\n"
+                                  "Off: solid casts.")
+        self.wall = self._spin(1.5, 5, 2, "How thick the walls of a hollow cast are (1.5-5 mm).\n"
+                                          "Thinner saves more resin; 2 mm is a sturdy default.")
+        self.inner_smooth = self._spin(0, 6, 3, "The most the inside of a hollow cast is rounded (0-6 mm),\n"
+                                                 "like a ball of this size rolled around inside it.\n"
+                                                 "Narrow parts (like the front) automatically use a smaller ball,\n"
+                                                 "so the hollow continues all the way round.\n"
+                                                 "The wall only gets thicker where it rounds, never thinner. 0 = no rounding.")
+        for w in (self.wall, self.inner_smooth):
+            w.setEnabled(False)
+            self.hollow_cb.toggled.connect(w.setEnabled)
+        wall_row = QtWidgets.QFormLayout()
+        wall_row.setLabelAlignment(QtCore.Qt.AlignLeft)
+        wall_row.addRow("Wall thickness", self.wall)
+        wall_row.addRow("Max inside smoothing", self.inner_smooth)
+        lay.addWidget(self.hollow_cb)
+        lay.addLayout(wall_row)
         self.b_gen = QtWidgets.QPushButton("Generate casts", objectName="primary")
-        self.b_gen.setToolTip("Close each loaded scan into a solid cast with a flat base,\n"
+        self.b_gen.setToolTip("Close each loaded scan into a cast with a flat base,\n"
                               "then check that it is watertight (printable).")
         self.b_gen.clicked.connect(self.generate)
         lay.addWidget(self.b_gen)
@@ -482,8 +502,16 @@ class Window(QtWidgets.QMainWindow):
         self.b_reset = QtWidgets.QPushButton("Reset view")
         self.b_reset.setToolTip("Put the camera back to the default angle.")
         self.b_reset.clicked.connect(lambda: self.render(reset=True))
-        row.addWidget(self.b_reset)
+        row.addStretch(1)
         lay.addLayout(row)
+        cam_row = QtWidgets.QHBoxLayout()
+        cam_row.addWidget(self.b_reset)
+        self.b_under = QtWidgets.QPushButton("Look underneath")
+        self.b_under.setToolTip("Turn the camera to the other side of the casts,\n"
+                                "for example to see inside a hollow cast.")
+        self.b_under.clicked.connect(self.look_underneath)
+        cam_row.addWidget(self.b_under)
+        lay.addLayout(cam_row)
         panel.addWidget(self.card_view)
 
         # status
@@ -519,6 +547,18 @@ class Window(QtWidgets.QMainWindow):
             (self.smooth, "Base smoothing",
              "Smooths the outline of the new base wall so it looks clean. Higher = rounder. "
              "The teeth and gums from the scan are never changed."),
+            (self.hollow_cb, "Hollow cast",
+             "Makes each cast a shell, open underneath, instead of solid: it prints with much "
+             "less resin. The outside (teeth, gums, base wall) stays exactly the same.<br><br>"
+             "<b>Wall thickness</b> sets how thick the shell is. 2 mm is sturdy; thinner saves "
+             "more resin.<br><br>"
+             "<b>Max inside smoothing</b> rounds the inside so it doesn't copy the teeth, like a ball "
+             "of that size rolled around inside. Narrow parts, such as the front of the arch, "
+             "automatically use a smaller ball, so the hollow continues all the way round. The wall "
+             "only gets thicker where it rounds, never thinner. 0 keeps an even wall that follows "
+             "the teeth.<br><br>"
+             "Tip: when printing flat on the build plate, liquid resin is trapped inside. "
+             "Drain it and rinse the inside well."),
             (self.b_gen, "Generate casts",
              "Builds the casts. A progress window shows how far along it is; you can cancel it.<br><br>"
              f"Each cast is then checked: <span style='color:{C_OK}'>✔ watertight</span> means it is "
@@ -531,13 +571,14 @@ class Window(QtWidgets.QMainWindow):
              "Saves one STL per cast. Pick a name like <i>Smith.stl</i> and you get "
              "<i>Smith_upper.stl</i> and <i>Smith_lower.stl</i>."),
             (self.card_view, "View",
-             "Show or hide each arch, or reset the camera. This only affects what you see."),
+             "Show or hide each arch, reset the camera, or <b>Look underneath</b> to see the "
+             "other side (for example, inside a hollow cast). This only affects what you see."),
             (self.view, "3D view",
              "Left-drag to rotate, right-drag or scroll to zoom, middle-drag (or Shift + left-drag) "
              "to move.<br><br>Scans are shown in grey-blue and beige; finished casts are lighter."),
             (self.card_status, "Status",
-             "Shows what is loaded, the result of the watertight check, size and volume of each cast, "
-             "and any warnings."),
+             "Shows what is loaded, the result of the watertight check, whether each cast is solid "
+             "or hollow, its size, and any warnings."),
             (self.b_help, "Help", "Press <b>?</b> any time to see this tour again. Hover over any "
                                   "control for a short note on what it does."),
         ]
@@ -633,8 +674,8 @@ class Window(QtWidgets.QMainWindow):
                 if r["repaired"]:
                     badge += " (auto-repaired)"
                 size = " × ".join(f"{x:.1f}" for x in c.extents)
-                lines.append(f"<b>{role.title()} cast</b>: {badge}<br>"
-                             f"{r['volume']:,.0f} mm³ · {size} mm")
+                kind = "hollow" if r.get("hollow") else "solid"
+                lines.append(f"<b>{role.title()} cast</b>: {badge}<br>{kind} · {size} mm")
             else:
                 lines.append(f"<b>{role.title()} cast</b>: <span style='color:{C_BAD}'>✖ not "
                              f"watertight</span> ({r['open_edges']} open edges, shown in red). "
@@ -731,9 +772,19 @@ class Window(QtWidgets.QMainWindow):
     def change_view(self):
         self.render(reset=False)
 
+    def look_underneath(self):
+        cam = self.plotter.camera
+        focus = np.array(cam.focal_point)
+        cam.position = tuple(2 * focus - np.array(cam.position))
+        self.plotter.reset_camera_clipping_range()
+        self.plotter.render()
+
     # ---- casting (in a background thread, with a progress window)
     def params(self):
-        return self.base.value(), self.trim.value(), self.smooth.value()
+        hollow = self.hollow_cb.isChecked()
+        wall = self.wall.value() if hollow else 0
+        inner = self.inner_smooth.value() if hollow else 0
+        return self.base.value(), self.trim.value(), self.smooth.value(), wall, inner
 
     def jobs(self):
         # work in a teeth-up frame for both arches
