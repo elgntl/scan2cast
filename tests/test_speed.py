@@ -97,3 +97,64 @@ def test_3d_view_and_qt_use_all_threads():
     assert vtkSMPTools.GetBackend() == "STDThread"
     assert vtkSMPTools.GetEstimatedNumberOfThreads() == n
     assert app.QtCore.QThreadPool.globalInstance().maxThreadCount() == n
+
+
+# ---------------------------------------------------------------- shared work in a build
+
+def _same_report(got, full):
+    assert got["watertight"] == full["watertight"]
+    assert got["open_edges"] == full["open_edges"]
+    assert got["winding_ok"] == full["winding_ok"]
+    assert got["volume"] == pytest.approx(full["volume"], rel=1e-9, abs=1e-9)
+
+
+@pytest.mark.parametrize("make", [
+    lambda: core.build_cast(horseshoe(), 8, 0, 4),                       # closed cast
+    lambda: scrambled(core.build_cast(horseshoe(), 8, 0, 4), 3),          # scrambled cast
+    lambda: horseshoe(),                                                  # open scan
+    lambda: trimesh.util.concatenate([trimesh.creation.icosphere(),
+                                      trimesh.creation.box().apply_translation([5, 0, 0])]),
+])
+def test_orient_faces_returns_the_printability_report(make):
+    m = make()
+    got = core.orient_faces(m)
+    _same_report(got, core.check_cast(m))
+
+
+def test_make_cast_does_not_redo_the_check(monkeypatch):
+    def no_second_check(mesh):
+        raise AssertionError("check_cast ran again on a cast that was already checked")
+    monkeypatch.setattr(core, "check_cast", no_second_check)
+    solid, report = core.make_cast(horseshoe(), 8, 0, 4)
+    assert report["watertight"] and not report["repaired"]
+
+
+# ---------------------------------------------------------------- opening scans
+
+def _old_largest_part(m):
+    parts = m.split(only_watertight=False)
+    big = max(parts, key=lambda p: len(p.faces))
+    big.remove_unreferenced_vertices()
+    return big
+
+
+def _triangles(m):
+    """The mesh as a sorted set of triangles (corner coordinates), independent of storage order."""
+    t = np.sort(np.asarray(m.vertices)[m.faces].reshape(len(m.faces), -1), axis=0)
+    return t[np.lexsort(t.T[::-1])]
+
+
+def test_one_piece_scan_is_used_as_it_is():
+    scan = horseshoe()
+    assert core.largest_part(scan) is scan
+
+
+def test_stray_bits_are_still_removed():
+    scan = horseshoe()
+    speck = trimesh.creation.icosphere(subdivisions=1, radius=0.5).apply_translation([0, 0, 40])
+    lone = trimesh.Trimesh([[90, 0, 0], [91, 0, 0], [90, 1, 0]], [[0, 1, 2]])
+    messy = trimesh.util.concatenate([speck, scan, lone])
+    got = core.largest_part(messy.copy())
+    assert len(got.faces) == len(scan.faces)
+    assert len(got.vertices) == len(scan.vertices)          # no leftover points of the bits
+    assert np.allclose(_triangles(got), _triangles(_old_largest_part(messy.copy())))

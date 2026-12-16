@@ -18,7 +18,7 @@ Open the upper and/or lower arch scan, press **Generate casts** and export water
   - ✔ means it is a closed solid, ready to print.
   - Small gaps are repaired automatically.
   - Any remaining gaps are shown as red lines, and you're warned before exporting.
-- **Fast, uses your whole processor.** At start it detects how many threads your CPU has and uses all of them. Both arches are built at the same time. Two scan-sized arches (about 400,000 triangles each) take about 3 seconds on a 6-core/12-thread CPU.
+- **Fast, uses your whole processor.** At start it detects how many threads your CPU has and uses all of them. Both arches are built at the same time. Two scan-sized arches (about 400,000 triangles each) take about 2 seconds on a 6-core/12-thread CPU. Pressing **Generate casts** again without changing anything is instant.
 - **Progress window.** Shows the percentage and current step while the casts are built, with a Cancel button.
 - **Built-in tutorial.** A guided tour explains every control the first time you open the app. Press **?** to see it again, or hover over any control for a short note.
 - **Two export orientations:** print-ready (base flat on the build plate, teeth up) or the closed-bite position.

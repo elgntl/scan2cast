@@ -13,15 +13,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-# Imported first on purpose: it tells the numeric libraries to use every CPU thread,
-# which only works before numpy is loaded.
-import scan2cast_core as core
-
-import numpy as np  # noqa: E402
-import pyvista as pv  # noqa: E402
-import trimesh  # noqa: E402
-from pyvistaqt import QtInteractor  # noqa: E402
-from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
+from PySide6 import QtCore, QtGui, QtWidgets
 
 APP_NAME = "Scan2Cast"
 SCAN_COLORS = {"upper": "#cfdcea", "lower": "#e6d9c0"}
@@ -72,6 +64,55 @@ QPushButton#help[coach="true"], QFrame#card[coach="true"], QFrame#view[coach="tr
 QDoubleSpinBox[coach="true"], QCheckBox[coach="true"] {{ border: 2px solid {C_WARN}; border-radius: 8px; }}
 QDialog#coach {{ background: {C_CARD}; border: 2px solid {C_WARN}; border-radius: 10px; }}
 """
+
+
+# ---------------------------------------------------------------- start-up splash
+
+def make_splash():
+    """A small 'Starting…' card, shown while the 3D and geometry libraries load."""
+    w, h = 420, 200
+    pix = QtGui.QPixmap(w, h)
+    pix.fill(QtGui.QColor(C_CARD))
+    p = QtGui.QPainter(pix)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    p.setPen(QtGui.QColor(C_LINE))
+    p.drawRect(0, 0, w - 1, h - 1)
+    p.fillRect(0, 0, w, 5, QtGui.QColor(C_ACCENT))
+    font = QtGui.QFont()
+    font.setPointSize(24)
+    font.setBold(True)
+    p.setFont(font)
+    p.setPen(QtGui.QColor(C_TEXT))
+    p.drawText(QtCore.QRect(0, 45, w, 50), QtCore.Qt.AlignCenter, APP_NAME)
+    font.setPointSize(10)
+    font.setBold(False)
+    p.setFont(font)
+    p.setPen(QtGui.QColor(C_MUTED))
+    p.drawText(QtCore.QRect(0, 95, w, 30), QtCore.Qt.AlignCenter,
+               "Intraoral scans to printable casts")
+    p.end()
+    splash = QtWidgets.QSplashScreen(pix)
+    splash.showMessage("Starting…", QtCore.Qt.AlignBottom | QtCore.Qt.AlignHCenter,
+                       QtGui.QColor(C_MUTED))
+    splash.show()
+    QtWidgets.QApplication.processEvents()
+    return splash
+
+
+SPLASH = None
+if __name__ == "__main__":
+    # Show something at once: the libraries imported below take a few seconds to load.
+    _qapp = QtWidgets.QApplication(sys.argv)
+    SPLASH = make_splash()
+
+# Imported first on purpose: it tells the numeric libraries to use every CPU thread,
+# which only works before numpy is loaded.
+import scan2cast_core as core  # noqa: E402
+
+import numpy as np  # noqa: E402
+import pyvista as pv  # noqa: E402
+import trimesh  # noqa: E402
+from pyvistaqt import QtInteractor  # noqa: E402
 
 
 # ---------------------------------------------------------------- helpers
@@ -295,6 +336,7 @@ class Window(QtWidgets.QMainWindow):
         self.scans = {}        # role -> scan in the shared aligned frame (bite position)
         self.cast_local = {}   # role -> cast with teeth up / base down (print orientation)
         self.reports = {}      # role -> watertight report of its cast
+        self._built_params = None  # settings the current casts were built with
         self.flip_extra = False
         self._thread = None
         self._build_ui()
@@ -610,10 +652,15 @@ class Window(QtWidgets.QMainWindow):
         """files: role -> path. Loads them, then re-aligns everything once."""
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
+            names = ", ".join(os.path.basename(p) for p in files.values())
+            self.status.setText(f"Loading {names}…")
+            QtWidgets.QApplication.processEvents()
+            # read the files at the same time, one thread each
+            with ThreadPoolExecutor(max_workers=len(files), thread_name_prefix="load") as pool:
+                loading = {role: pool.submit(core.load_raw, path) for role, path in files.items()}
+                loaded = {role: job.result() for role, job in loading.items()}
             for role, path in files.items():
-                self.status.setText(f"Loading {os.path.basename(path)}…")
-                QtWidgets.QApplication.processEvents()
-                self.raw[role] = core.load_raw(path)
+                self.raw[role] = loaded[role]
                 self.paths[role] = path
             self.flip_extra = False
             self.refresh_frame()
@@ -699,7 +746,15 @@ class Window(QtWidgets.QMainWindow):
             raise ValueError("Open a scan first.")
         if self._thread is not None:
             return
+        # Nothing changed since the last build (casts are cleared whenever a scan changes):
+        # keep them instead of building the same casts again.
+        if (self.cast_local and set(self.cast_local) == set(self.scans)
+                and self._built_params == self.params()):
+            self.refresh_status(f"<span style='color:{C_OK}'>Casts are up to date: "
+                                "nothing changed since they were generated.</span>")
+            return
         self.cast_local, self.reports = {}, {}
+        self._built_params = self.params()
 
         self.progress = QtWidgets.QProgressDialog("Starting…", "Cancel", 0, 100, self)
         self.progress.setWindowTitle("Generating casts")
@@ -808,9 +863,15 @@ class Window(QtWidgets.QMainWindow):
 def main():
     QtCore.QCoreApplication.setOrganizationName("ELGNTL")
     QtCore.QCoreApplication.setApplicationName("Scan2Cast")
-    app = QtWidgets.QApplication(sys.argv)
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    if SPLASH is not None:
+        SPLASH.showMessage("Opening the 3D view…", QtCore.Qt.AlignBottom | QtCore.Qt.AlignHCenter,
+                           QtGui.QColor(C_MUTED))
+        app.processEvents()
     w = Window()
     w.show()
+    if SPLASH is not None:
+        SPLASH.finish(w)
     QtCore.QTimer.singleShot(400, w.maybe_show_tutorial)
     sys.exit(app.exec())
 

@@ -42,12 +42,33 @@ class Cancelled(Exception):
 
 # ---------------------------------------------------------------- loading
 
+def face_pieces(F):
+    """Label which separate piece each triangle belongs to (triangles sharing an edge are
+    in the same piece). Returns (number of pieces, label per triangle)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    F = np.asarray(F)
+    nf = len(F)
+    E = F[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    key = E.min(1).astype(np.int64) * (int(F.max()) + 1) + E.max(1)
+    order = np.argsort(key, kind="stable")
+    same = key[order][1:] == key[order][:-1]           # neighbouring entries = one shared edge
+    a, b = order[:-1][same] // 3, order[1:][same] // 3
+    G = coo_matrix((np.ones(len(a)), (a, b)), shape=(nf, nf))
+    return connected_components(G, directed=False)
+
+
 def largest_part(m):
-    parts = m.split(only_watertight=False)
-    if len(parts) == 0:
+    """Keep only the biggest piece of a scan, dropping stray bits the scanner left.
+    A scan that is already one piece (the usual case) is returned as it is, uncopied."""
+    if len(m.faces) == 0:
         raise ValueError("The mesh is empty.")
-    m = max(parts, key=lambda p: len(p.faces))
-    m.remove_unreferenced_vertices()
+    n, label = face_pieces(m.faces)
+    if n > 1:
+        keep = label == np.argmax(np.bincount(label))
+        m.update_faces(keep)
+    if np.count_nonzero(np.bincount(m.faces.ravel(), minlength=len(m.vertices))) < len(m.vertices):
+        m.remove_unreferenced_vertices()
     return m
 
 
@@ -257,7 +278,7 @@ def build_skirt(outer, z_base, smooth_mm):
     return verts, np.vstack(faces)
 
 
-def build_cast(mesh, base_mm, trim_mm, smooth_mm=3.0, progress=None):
+def build_cast(mesh, base_mm, trim_mm, smooth_mm=3.0, progress=None, with_report=False):
     """Close an open scan (teeth up) into a solid cast with a flat base.
 
     progress(fraction, message) is called as work advances; it may raise Cancelled.
@@ -303,9 +324,9 @@ def build_cast(mesh, base_mm, trim_mm, smooth_mm=3.0, progress=None):
     report(0.75, "Joining and orienting surfaces")
     solid = trimesh.util.concatenate([m] + parts)
     solid.merge_vertices()
-    orient_faces(solid)
+    checked = orient_faces(solid)
     report(1.0, "Done")
-    return solid
+    return (solid, checked) if with_report else solid
 
 
 # ---------------------------------------------------------------- face orientation
@@ -313,41 +334,45 @@ def build_cast(mesh, base_mm, trim_mm, smooth_mm=3.0, progress=None):
 def orient_faces(mesh):
     """Make every triangle face the same way, pointing outwards. In place.
 
-    Does the job of trimesh.repair.fix_winding + fix_normals, but with array operations
-    instead of a Python loop per triangle: about 60 s -> under a second on a
-    400k-triangle scan.
+    Does the job of trimesh.repair.fix_winding + fix_normals with array operations
+    (about 60 s -> under a second on a 400k-triangle scan). Returns the same printability
+    report as check_cast(mesh), worked out from what this pass already found, so a fresh
+    cast doesn't have to be checked a second time.
     """
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import breadth_first_order, connected_components
     F = np.asarray(mesh.faces).copy()
     nf = len(F)
     if nf == 0:
-        return mesh
-    adj = np.asarray(mesh.face_adjacency)          # pairs of faces sharing an edge
-    shared = np.asarray(mesh.face_adjacency_edges)  # the two vertices they share
+        return {"watertight": False, "open_edges": 0, "winding_ok": False, "volume": 0.0}
 
-    def runs_forward(faces, u, v):                 # does u -> v appear in the face's order?
-        pu = np.argmax(F[faces] == u[:, None], axis=1)
-        pv = np.argmax(F[faces] == v[:, None], axis=1)
-        return (pv - pu) % 3 == 1
-
-    u, v = shared[:, 0], shared[:, 1]
+    # every edge of every triangle, in triangle order: edge i belongs to triangle i // 3
+    E = F[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    lo, hi = E.min(1).astype(np.int64), E.max(1).astype(np.int64)
+    key = lo * (int(F.max()) + 1) + hi
+    order = np.argsort(key, kind="stable")
+    ks = key[order]
+    starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]])
+    counts = np.diff(np.r_[starts, len(ks)])
+    pair = starts[counts == 2]                      # edges shared by exactly two triangles
+    e0, e1 = order[pair], order[pair + 1]
+    a, b = e0 // 3, e1 // 3                         # the two triangles
     # neighbours agree when they run along their shared edge in opposite directions
-    disagree = runs_forward(adj[:, 0], u, v) == runs_forward(adj[:, 1], u, v)
+    disagree = E[e0, 0] == E[e1, 0]
 
-    G = coo_matrix((np.ones(len(adj)), (adj[:, 0], adj[:, 1])), shape=(nf, nf)).tocsr()
+    G = coo_matrix((np.ones(len(a)), (a, b)), shape=(nf, nf)).tocsr()
     n_bodies, body = connected_components(G, directed=False)
-    key = np.minimum(adj[:, 0], adj[:, 1]).astype(np.int64) * nf + np.maximum(adj[:, 0], adj[:, 1])
-    by_key = np.argsort(key)
-    key_sorted = key[by_key]
+    pk = np.minimum(a, b).astype(np.int64) * nf + np.maximum(a, b)
+    by_pk = np.argsort(pk)
+    pk_sorted = pk[by_pk]
 
     flip = [False] * nf
     for root in np.unique(body, return_index=True)[1]:
-        order, pred = breadth_first_order(G, int(root), directed=False, return_predecessors=True)
-        child = order[1:]
+        bfs, pred = breadth_first_order(G, int(root), directed=False, return_predecessors=True)
+        child = bfs[1:]
         parent = pred[child]
         k = np.minimum(child, parent).astype(np.int64) * nf + np.maximum(child, parent)
-        dis = disagree[by_key[np.searchsorted(key_sorted, k)]]
+        dis = disagree[by_pk[np.searchsorted(pk_sorted, k)]]
         # a face flips if its BFS parent flipped XOR the two disagree; parents come first
         for c, p, d in zip(child.tolist(), parent.tolist(), dis.tolist()):
             flip[c] = flip[p] ^ d
@@ -357,11 +382,20 @@ def orient_faces(mesh):
     # point each body outwards: its signed volume must be positive
     V = np.asarray(mesh.vertices)
     tet = np.einsum("ij,ij->i", V[F[:, 0]], np.cross(V[F[:, 1]], V[F[:, 2]])) / 6.0
-    inward = np.bincount(body, weights=tet, minlength=n_bodies) < 0
-    turn = inward[body]
+    body_vol = np.bincount(body, weights=tet, minlength=n_bodies)
+    turn = (body_vol < 0)[body]
     F[turn] = F[turn][:, ::-1]
     mesh.faces = F
-    return mesh
+
+    watertight = bool(np.all(counts == 2))
+    # flipping a triangle reverses its edges; both neighbours share a body, so turns cancel
+    winding_ok = not np.any(disagree ^ flip[a] ^ flip[b])
+    return {
+        "watertight": watertight,
+        "open_edges": int(np.count_nonzero(counts == 1)),
+        "winding_ok": bool(winding_ok),
+        "volume": float(np.abs(body_vol).sum()) if watertight else 0.0,
+    }
 
 
 # ---------------------------------------------------------------- printability
@@ -393,8 +427,7 @@ def repair_cast(mesh):
 def make_cast(scan, base_mm, trim_mm, smooth_mm, progress=None):
     """build_cast + watertight check, with one automatic repair attempt.
     Returns (solid, report); report['repaired'] says whether a repair was needed."""
-    solid = build_cast(scan, base_mm, trim_mm, smooth_mm, progress)
-    report = check_cast(solid)
+    solid, report = build_cast(scan, base_mm, trim_mm, smooth_mm, progress, with_report=True)
     report["repaired"] = False
     if not (report["watertight"] and report["winding_ok"]):
         fixed = repair_cast(solid)
