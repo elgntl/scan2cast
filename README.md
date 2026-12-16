@@ -21,7 +21,7 @@ Open the upper and/or lower arch scan, press **Generate casts** and export water
 - **Fast, uses your whole processor.** At start it detects how many threads your CPU has and uses all of them. Both arches are built at the same time. Two scan-sized arches (about 400,000 triangles each) take about 2 seconds on a 6-core/12-thread CPU. Pressing **Generate casts** again without changing anything is instant.
 - **Progress window.** Shows the percentage and current step while the casts are built, with a Cancel button.
 - **Built-in tutorial.** A guided tour explains every control the first time you open the app. Press **?** to see it again, or hover over any control for a short note.
-- **Hollow casts that save resin.** Tick **Hollow cast** to get a shell with even walls (1.5–5 mm, default 2 mm), open underneath. The outside stays exactly the same.
+- **Hollow casts that save resin.** Tick **Hollow cast** to get a shell with even walls (1.5–5 mm, default 2 mm), open underneath. The outside stays exactly the same. Drain holes (1–4, default 2) stop it sealing against the build plate.
 - **Two export orientations:** print-ready (base flat on the build plate, teeth up) or the closed-bite position.
   <br><img src="docs/screenshot2.png" alt="the final cast made by the software" width="640">
 
@@ -66,6 +66,9 @@ python scan2cast.py
 | **Hollow cast** | On: each cast is a shell, open underneath, that prints with much less resin. Off: solid casts. | Off |
 | **Wall thickness** | How thick the walls of a hollow cast are, from 1.5 to 5 mm. Thinner saves more resin. | 2 mm |
 | **Max inside smoothing** | The most the inside of a hollow cast is rounded, from 0 to 6 mm, like a ball of that size rolled around inside it. The inside stops copying the teeth. Narrow parts, such as the front of the arch, automatically use a smaller ball so the hollow continues all the way round. The wall only gets thicker where it rounds, never thinner. 0 = an even wall that follows the teeth. | 3 mm |
+| **Drain holes** | Small half-circle arches cut through the base wall of a hollow cast, open right down to the bottom edge, so it doesn't seal against the build plate like a suction cup. Resin drains from the very first printed layer. | On |
+| **Number of holes** | 1 to 4. 2 = one at each back end of the arch; 3 and 4 add holes on the cheek side, halfway to the front. A separate part of the hollow that none of them reaches gets a hole of its own (up to 4 in all). | 2 |
+| **Hole size** | How wide each drain hole is at the bottom, from 1.5 to 4 mm. It is a half circle, so it is half as tall. | 4 mm |
 | **Print orientation** | On: each cast stands on its base at height 0, ready to print. Off: both casts stay in the closed-bite position. | Off |
 
 ### File names that are matched automatically
@@ -91,7 +94,7 @@ The rest of the name has to match, so `Smith_upper.stl` is never paired with `Jo
 
 ### Printing hollow casts
 
-A hollow cast printed flat on the build plate traps liquid resin inside. After printing, drain it and rinse the inside well before curing.
+A hollow cast printed flat on the build plate would seal against the plate like a suction cup and trap liquid resin inside. **Drain holes** (on by default) let resin flow in and out while it prints. After printing, rinse the inside well and check the holes are clear before curing. If you'd rather add holes in your slicer, untick **Drain holes**.
 
 ## Build a standalone Windows app
 
@@ -123,7 +126,8 @@ The app is created in `dist\Scan2Cast\Scan2Cast.exe`. Zip the whole `dist\Scan2C
    - A wall is built from that edge downwards, through gradually smoothed and evenly resampled rings, to a flat, triangulated base.
    - Small holes inside the scan are filled.
 4. **Hollow (optional):** the outside surface is kept as it is. The cast is filled into a fine 3D grid (cubes of about 0.25 mm). Each cube's depth below the outside is measured, and the inside surface is drawn where that depth equals the wall thickness, so the wall can't fold through itself. **Max inside smoothing** then keeps only the part of the hollow a ball of that radius can reach, which rounds off the bumps the teeth would leave. Where the hollow is too narrow for that ball, smaller balls (2.5 mm down to 0.5 mm) are tried. A newly reached area is only added if it continues down to the open bottom, like the front of an arch; dents hanging from the roof stay filled. Finally the inside surface is smoothed without shrinking it, which removes the steps of the grid. Both surfaces are cut at the base and joined by a flat ring, which leaves the cast open underneath. Points closer than 1 micron are welded, so the shell stays watertight after it is saved as STL.
-5. **Check:** each cast is tested for watertightness, consistent face orientation and positive volume, and repaired automatically if needed.
+5. **Drain holes (optional, hollow casts only):** the cast is sliced just above the bottom to find the hollow and the outside wall. Half-circle arches are cut straight from the hollow out through the wall, with nothing under them: first at the two back ends of the arch, then on the cheek side. Each one is checked to run open from the hollow to the outside, and left out if it doesn't.
+6. **Check:** each cast is tested for watertightness, consistent face orientation and positive volume, and repaired automatically if needed.
 
 The geometry code is in `scan2cast_core.py`, with no GUI code. The app window is in `scan2cast.py`.
 
@@ -146,7 +150,9 @@ Pinned versions are in [`requirements.txt`](requirements.txt).
 | [scipy](https://scipy.org) | Smoothing the base outline |
 | [trimesh](https://trimesh.org) | Loading, editing, checking and exporting meshes |
 | [networkx](https://networkx.org) | Needed by trimesh to find scan edges and fix face orientation |
-| [shapely](https://shapely.readthedocs.io) | Needed by trimesh for the trim cut |
+| [shapely](https://shapely.readthedocs.io) | Needed by trimesh for the trim cut; placing drain holes |
+| [manifold3d](https://github.com/elalish/manifold) | Cutting drain holes (clean, watertight cuts) |
+| [edt](https://github.com/seung-lab/euclidean-distance-transform-3d) | Fast 3D distance measurement for hollow casts, on all CPU threads |
 | [mapbox_earcut](https://github.com/skogler/mapbox_earcut_python) | Triangulating the flat base |
 | [PySide6](https://doc.qt.io/qtforpython-6/) | The app window (Qt) |
 | [pyvista](https://pyvista.org), [pyvistaqt](https://qtdocs.pyvista.org), [vtk](https://vtk.org) | The 3D view |

@@ -80,11 +80,67 @@ def boundary_loops(m):
     return loops
 
 
+GAP_MAX_EDGES = 40   # open loops up to this many edges, besides the scan's edge, are gaps
+
+
+def fill_small_gaps(m, max_edges=GAP_MAX_EDGES):
+    """Close small gaps inside a scan (a missing triangle or a few), keeping the scan's
+    outer edge open: each small open loop gets a fan of triangles around its middle,
+    facing the same way as the scan. In place; returns how many gaps were closed.
+
+    Done once when a scan is opened, so every Generate starts from a sound scan instead of
+    repairing the whole cast each time."""
+    F = np.asarray(m.faces)
+    E = F[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    n = len(m.vertices)
+    key = np.minimum(E[:, 0], E[:, 1]).astype(np.int64) * n + np.maximum(E[:, 0], E[:, 1])
+    _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+    open_e = E[cnt[inv] == 1]
+    if len(open_e) == 0:
+        return 0
+    nxt = {}
+    for a, b in open_e.tolist():
+        if a in nxt:                              # a point on two open loops: leave it alone
+            nxt[a] = -1
+        else:
+            nxt[a] = b
+    loops, seen = [], set()
+    for start in list(nxt):
+        if start in seen or nxt[start] < 0:
+            continue
+        loop, v = [], start
+        while v not in seen and v in nxt and nxt[v] >= 0 and len(loop) <= max_edges + 1:
+            seen.add(v); loop.append(v); v = nxt[v]
+        if v == start and 3 <= len(loop) <= max_edges:
+            loops.append(loop)
+    edge_len = max((len(e.points) - 1 for e in m.outline().entities), default=0)
+    loops = [l for l in loops if len(l) < edge_len]       # never the scan's outer edge
+    if not loops:
+        return 0
+    V = np.asarray(m.vertices)
+    new_v, new_f = [], []
+    for loop in loops:
+        c = n + len(new_v)
+        new_v.append(V[loop].mean(0))
+        # the scan runs a -> b along its open edge; the fill runs b -> a, so it faces the same way
+        new_f += [[b, a, c] for a, b in zip(loop, loop[1:] + loop[:1])]
+    colours = m.visual.vertex_colors if m.visual.kind == "vertex" else None
+    m.visual = trimesh.visual.ColorVisuals()      # set aside while the points change
+    m.vertices = np.vstack([V, new_v])
+    m.faces = np.vstack([F, new_f])
+    if colours is not None and len(colours) == n:   # each new point: its gap's average colour
+        extra = [colours[l].mean(0) for l in loops]
+        m.visual = trimesh.visual.ColorVisuals(m, vertex_colors=np.vstack([colours, extra]).astype(np.uint8))
+    return len(loops)
+
+
 def load_raw(path):
     m = trimesh.load(path, force="mesh")
     if not isinstance(m, trimesh.Trimesh) or len(m.faces) == 0:
         raise ValueError(f"No triangles found in {os.path.basename(path)}.")
-    return largest_part(m)
+    m = largest_part(m)
+    fill_small_gaps(m)
+    return m
 
 
 # ---------------------------------------------------------------- opposing jaw
@@ -367,7 +423,8 @@ def orient_faces(mesh):
     pk_sorted = pk[by_pk]
 
     flip = [False] * nf
-    for root in np.unique(body, return_index=True)[1]:
+    roots = np.unique(body, return_index=True)[1] if disagree.any() else []   # already agree
+    for root in roots:
         bfs, pred = breadth_first_order(G, int(root), directed=False, return_predecessors=True)
         child = bfs[1:]
         parent = pred[child]
@@ -425,8 +482,13 @@ def weld(mesh, tol=1e-3):
     ok = (F[:, 0] != F[:, 1]) & (F[:, 1] != F[:, 2]) & (F[:, 0] != F[:, 2])
     F = F[ok]
     # two triangles collapsed onto the same three points form a zero-thickness fin: drop both
-    key = np.sort(F, axis=1)
-    _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    key = np.sort(F, axis=1).astype(np.int64)
+    n = int(key.max()) + 1 if len(key) else 1
+    if n < 2_000_000:                                  # one number per triangle: much faster
+        key = (key[:, 0] * n + key[:, 1]) * n + key[:, 2]
+        _, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+    else:
+        _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
     F = F[cnt[inv.ravel()] == 1]
     mesh.faces = F
     mesh.remove_unreferenced_vertices()
@@ -461,8 +523,86 @@ def _stitch(outer, inner):
     return np.vstack([outer, inner]), np.array(faces)
 
 
+def _ring_faces(rim, holes):
+    """Triangles for the flat ring between the outer base loop and the hollow's opening(s),
+    using the loops' own points (vertices: rim first, then each hole). Returns (pts, faces).
+
+    The ring must lie flat, one layer thick: its triangles' area has to match the ring's
+    true area. Tried in order until one passes: manifold's robust triangulator, then the
+    walk along both loops (one hole), then earcut."""
+    from shapely.geometry import Polygon
+    pts = np.vstack([rim] + list(holes))
+    try:
+        true_area = Polygon(rim[:, :2], [h[:, :2] for h in holes]).buffer(0).area
+    except Exception:
+        true_area = None
+
+    def lies_flat(faces):
+        faces = np.asarray(faces).reshape(-1, 3)
+        if not len(faces) or true_area is None:
+            return len(faces) > 0
+        t = pts[faces][:, :, :2]
+        u, v = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+        area = 0.5 * np.abs(u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]).sum()
+        return abs(area - true_area) <= 1e-3 * true_area + 1e-6
+
+    # rim counter-clockwise, holes clockwise; remember where each point sits in `pts`
+    ccw, order, at = [], [], 0
+    for loop, want_ccw in zip([rim] + list(holes), [True] + [False] * len(holes)):
+        idx = np.arange(at, at + len(loop))
+        at += len(loop)
+        if (_signed_area(loop) > 0) != want_ccw:
+            loop, idx = loop[::-1], idx[::-1]
+        ccw.append(loop)
+        order.append(idx)
+    try:
+        import manifold3d as mf
+        tri = np.asarray(mf.triangulate([np.ascontiguousarray(l[:, :2], dtype=np.float64) for l in ccw]))
+        faces = np.concatenate(order)[tri]            # back to the points as stacked above
+        if lies_flat(faces):
+            return pts, faces
+    except Exception:
+        pass
+    if len(holes) == 1:
+        p2, faces = _stitch(rim, holes[0])
+        if lies_flat(faces):
+            return p2, faces
+    ends = np.cumsum([len(rim)] + [len(h) for h in holes]).astype(np.uint32)
+    faces = earcut.triangulate_float64(np.ascontiguousarray(pts[:, :2], dtype=np.float64), ends)
+    return pts, np.asarray(faces).reshape(-1, 3)
+
+
 ROUND_GAP_MM = 1.0   # mm a new area must be away from the hollow to be judged on its own
 ROUND_STEPS_MM = (2.5, 2.0, 1.5, 1.0, 0.5)   # smaller balls tried for narrower parts
+
+
+def _distance(mask, h):
+    """Distance (mm) from each True cube of a 3D grid of cubes h mm wide to the nearest False
+    one: scipy's distance_transform_edt, worked out on all CPU threads by the edt library
+    when it is installed (same answers, several times faster)."""
+    mask = np.asarray(mask, dtype=bool)
+    try:
+        import edt
+    except ImportError:
+        edt = None
+    if edt is None or mask.all():                 # no False cube: edt says inf, scipy doesn't
+        from scipy.ndimage import distance_transform_edt
+        return distance_transform_edt(mask, sampling=h)
+    return edt.edt(np.ascontiguousarray(mask), anisotropy=(h, h, h), parallel=os.cpu_count() or 1)
+
+
+def _can_still_reach_bottom(hollow, kept, rejected, k_base, gap, h):
+    """Whether a smaller ball could still add anything: only areas reaching the open bottom
+    are added, judged by their parts more than `gap` from the hollow kept so far. If no such
+    unjudged cube is left in the bottom layers, none will be later (they only get fewer).
+    The arrays are the bottom layers of the grid, with a little extra above."""
+    waiting = (hollow & ~kept & ~rejected)[:k_base]
+    if not waiting.any():
+        return False
+    if not kept.any():
+        return True
+    far = _distance(~kept, h)[:k_base] > gap
+    return bool((waiting & far).any())
 
 
 def _round_inside(room, r_max, h, k_base, report=lambda f, msg: None):
@@ -479,7 +619,7 @@ def _round_inside(room, r_max, h, k_base, report=lambda f, msg: None):
     faster). The result is scaled back up, and still capped by the fine room field.
     Returns a new room field; the hollow only shrinks, so walls never get thinner.
     """
-    from scipy.ndimage import distance_transform_edt, gaussian_filter, label, zoom
+    from scipy.ndimage import gaussian_filter, label, zoom
     if r_max <= 0:
         return room
     fine_room, fine_shape = room, room.shape
@@ -490,36 +630,40 @@ def _round_inside(room, r_max, h, k_base, report=lambda f, msg: None):
     gap = ROUND_GAP_MM
     kept = np.zeros_like(hollow)
     rejected = np.zeros_like(hollow)               # turned down for a bigger ball: stays out
+    slab = k_base + int(np.ceil(gap / h)) + 2      # the bottom layers, plus room to measure gap
     for k, r in enumerate(radii):
+        if k and not _can_still_reach_bottom(hollow[:slab], kept[:slab], rejected[:slab],
+                                             k_base, gap, h):
+            break                                  # nothing a smaller ball finds could be added
         centre = room > r                          # where a ball of radius r fits
         if not centre.any():
             continue
         report(0.4 + 0.15 * k / len(radii), f"Rounding the inside ({r:g} mm)")
-        reached = (distance_transform_edt(~centre, sampling=h) - 0.5 * h < r) & hollow
+        reached = (_distance(~centre, h) - 0.5 * h < r) & hollow
         new = reached & ~kept & ~rejected
         if kept.any() and new.any():
-            seed = new & (distance_transform_edt(~kept, sampling=h) > gap)
+            seed = new & (_distance(~kept, h) > gap)
             parts, n = label(seed)
             to_bottom = np.zeros(n + 1, dtype=bool)
             to_bottom[np.unique(parts[:k_base])] = True
             to_bottom[0] = False
             seed = to_bottom[parts]
-            accepted = new & (distance_transform_edt(~seed, sampling=h) <= gap + h) if seed.any() \
+            accepted = new & (_distance(~seed, h) <= gap + h) if seed.any() \
                 else np.zeros_like(new)
             rejected |= new & ~accepted
             new = accepted
         kept |= new
     if not kept.any():                             # too narrow even for the smallest ball
         return fine_room
-    edge = np.where(kept, distance_transform_edt(kept, sampling=h) - 0.5 * h,
-                    0.5 * h - distance_transform_edt(~kept, sampling=h))
+    edge = np.where(kept, _distance(kept, h) - 0.5 * h,
+                    0.5 * h - _distance(~kept, h))
     edge = gaussian_filter(edge.astype(np.float32), 1.0)
     edge = zoom(edge, [f / c for f, c in zip(fine_shape, edge.shape)], order=1, grid_mode=False)
     edge = gaussian_filter(edge[:fine_shape[0], :fine_shape[1], :fine_shape[2]], 1.0)  # no kinks
     return np.minimum(fine_room, edge)             # never more hollow than the wall allows
 
 
-def hollow_out(solid, wall_mm, inner_smooth_mm=3.0, progress=None):
+def hollow_out(solid, wall_mm, inner_smooth_mm=3.0, progress=None, cache=None):
     """Turn a solid cast into a shell with walls wall_mm thick, open underneath.
 
     The outside stays exactly as it was. The inside surface is built from a 3D grid: the
@@ -530,11 +674,10 @@ def hollow_out(solid, wall_mm, inner_smooth_mm=3.0, progress=None):
     inner_smooth_mm rounds the inside like a ball of that radius rolled around in the hollow:
     bumps and grooves smaller than the ball (the teeth) are filled in, so the inside doesn't
     copy them. The wall only gets thicker where that happens, never thinner. 0 = no rounding.
-    """
-    import pyvista as pv
-    from scipy.ndimage import distance_transform_edt, gaussian_filter
-    from vtkmodules.vtkImagingStencil import vtkImageStencilToImage, vtkPolyDataToImageStencil
 
+    cache: optional dict kept between calls for the same solid (see make_cast). The measured
+    wall depth is kept in it, so a new inside smoothing only redoes the steps after it.
+    """
     def report(f, msg):
         if progress is not None:
             progress(f, msg)
@@ -544,6 +687,29 @@ def hollow_out(solid, wall_mm, inner_smooth_mm=3.0, progress=None):
     too_thick = ValueError(f"Wall thickness {wall_mm:g} mm is too thick for this cast: no room "
                            "is left for a hollow inside. Use a thinner wall or a thicker base.")
 
+    kept = cache.get("depth") if cache is not None else None
+    if kept is not None and kept[0] == wall_mm:
+        h, lo, dims, k_base, depth = kept[1]
+    else:
+        h, lo, dims, k_base, depth = _measure_depth(solid, wall_mm, report)
+        if cache is not None:
+            cache["depth"] = (wall_mm, (h, lo, dims, k_base, depth))
+    margin = 0.05                                   # keeps the final smoothing from thinning the wall
+    room = depth - (wall_mm + margin)               # > 0: may be hollow
+
+    # 2b. round the inside with the biggest ball that fits each part of the hollow
+    room = _round_inside(room, float(inner_smooth_mm or 0), h, k_base, report)
+    return _finish_hollow(solid, room, h, lo, dims, z_base, too_thick, report)
+
+
+def _measure_depth(solid, wall_mm, report):
+    """Steps 1-2 of hollow_out: (h, lo, dims, k_base, depth) - the grid and each cube's
+    depth below the outside surface."""
+    import pyvista as pv
+    from scipy.ndimage import gaussian_filter
+    from vtkmodules.vtkImagingStencil import vtkImageStencilToImage, vtkPolyDataToImageStencil
+    V = np.asarray(solid.vertices)
+    z_base = float(V[:, 2].min())
     # 1. fill the cast into a grid of cubes; extend it below the base, so the hollow is
     #    measured from the side walls only and comes out open underneath
     report(0.05, "Filling the cast into a 3D grid")
@@ -574,15 +740,16 @@ def hollow_out(solid, wall_mm, inner_smooth_mm=3.0, progress=None):
     #    surface so it lies between grid points instead of snapping to them (no steps)
     report(0.3, "Measuring the wall")
     depth = np.where(inside,
-                     distance_transform_edt(inside, sampling=h) - 0.5 * h,
-                     0.5 * h - distance_transform_edt(~inside, sampling=h)).astype(np.float32)
+                     _distance(inside, h) - 0.5 * h,
+                     0.5 * h - _distance(~inside, h)).astype(np.float32)
     depth = gaussian_filter(depth, 1.0)
-    margin = 0.05                                   # keeps the final smoothing from thinning the wall
-    room = depth - (wall_mm + margin)               # > 0: may be hollow
+    return h, lo, dims, k_base, depth
 
-    # 2b. round the inside with the biggest ball that fits each part of the hollow
-    room = _round_inside(room, float(inner_smooth_mm or 0), h, k_base, report)
 
+def _finish_hollow(solid, room, h, lo, dims, z_base, too_thick, report):
+    """Steps 3-5 of hollow_out: the inside surface, the open bottom and the joined shell."""
+    import pyvista as pv
+    V, F = np.asarray(solid.vertices), np.asarray(solid.faces)
     # 3. the inside surface: the edge of the hollow, then smoothed without shrinking
     report(0.6, "Drawing the inside surface")
     grid = pv.ImageData(dimensions=dims, spacing=(h, h, h), origin=lo)
@@ -626,13 +793,7 @@ def hollow_out(solid, wall_mm, inner_smooth_mm=3.0, progress=None):
     rims = sorted(_loops(outer), key=len, reverse=True)
     if not rims or not holes:
         raise too_thick
-    rim = rims[0]
-    if len(holes) == 1:
-        pts, tri = _stitch(rim, holes[0])
-    else:                                       # several hollows: triangulate the ring with holes
-        pts = np.vstack([rim] + holes)
-        ends = np.cumsum([len(rim)] + [len(l) for l in holes]).astype(np.uint32)
-        tri = earcut.triangulate_float64(np.ascontiguousarray(pts[:, :2], dtype=np.float64), ends)
+    pts, tri = _ring_faces(rims[0], holes)
     pts = pts.copy()
     pts[:, 2] = z_base
     ring = trimesh.Trimesh(pts, np.asarray(tri).reshape(-1, 3), process=False)
@@ -642,6 +803,240 @@ def hollow_out(solid, wall_mm, inner_smooth_mm=3.0, progress=None):
     shell = trimesh.util.concatenate([outer, inner, ring])
     shell.merge_vertices()
     return weld(shell)
+
+
+# ---------------------------------------------------------------- drain holes
+
+DRAIN_MAX = 4
+DRAIN_CHECK_MM = 0.3      # height above the bottom where holes are planned and checked
+
+
+def _ring_points(ring, step=0.2):
+    """Points every `step` mm along a shapely ring."""
+    n = max(8, int(ring.length / step))
+    return np.array([ring.interpolate(t, normalized=True).coords[0] for t in np.linspace(0, 1, n)])
+
+
+def _ray_hits(origin, d, ring, reach=60.0):
+    """Distances along the ray origin + t*d (t > 0) where it crosses the ring, nearest first."""
+    from shapely.geometry import LineString
+    hit = LineString([origin, origin + d * reach]).intersection(ring)
+    pts = [g.coords[0] for g in getattr(hit, "geoms", [hit]) if not g.is_empty and g.geom_type == "Point"]
+    return sorted(float(np.dot(np.asarray(q) - origin, d)) for q in pts)
+
+
+def _slice_shape(mesh, z):
+    """The cast's material where the plane at height z cuts it, as a shapely shape (or None)."""
+    from shapely.geometry import Polygon
+    section = mesh.section(plane_origin=[0, 0, z], plane_normal=[0, 0, 1])
+    if section is None:
+        return None
+    shape = None
+    for loop in section.discrete:
+        if len(loop) < 4:
+            continue
+        ring = Polygon(loop[:, :2]).buffer(0)
+        shape = ring if shape is None else shape.symmetric_difference(ring)
+    return None if shape is None or shape.is_empty else shape
+
+
+def _drill_plan(cast, count, size_mm, z_base):
+    """Where to cut: a list of (pocket, 2D start, 2D end, wall mm) running from inside the
+    hollow out through the wall, judged just above the bottom, plus how many pockets there are.
+
+    Holes go, in this order: the two back ends of the arch, then the cheek side of each half
+    halfway to the front. Each runs from inside the hollow straight out through the wall.
+    A pocket of the hollow that none of them reaches gets its own hole, up to DRAIN_MAX in all.
+    """
+    from scipy.spatial import cKDTree
+    from shapely.geometry import Point, Polygon
+    shape = _slice_shape(cast, z_base + DRAIN_CHECK_MM)
+    if shape is None:
+        return [], 0
+    parts = list(getattr(shape, "geoms", [shape]))
+    pockets = [Polygon(r) for g in parts for r in g.interiors if Polygon(r).area > 1.0]
+    if not pockets:
+        return [], 0
+    outside = [g.exterior for g in parts]
+    out_pts = np.vstack([_ring_points(r) for r in outside])
+    out_tree = cKDTree(out_pts)
+    pocket_pts = [_ring_points(pk.exterior) for pk in pockets]
+    pocket_trees = [cKDTree(pts) for pts in pocket_pts]
+    from shapely.geometry import LineString
+    half = size_mm / 2 + 0.3                      # the hole's half width, with a little to spare
+
+    def across(c, d):
+        """The hole's full width at point c, for a hole running along d."""
+        side = np.array([-d[1], d[0]]) * half
+        return LineString([c - side, c + side])
+
+    def inner_end(k, p, d):
+        """Go in from p (on the hollow's edge) until the hole's whole width is in the hollow,
+        so no strip of wall is left where the inside wall isn't square to the hole."""
+        for t in np.arange(0.0, size_mm, 0.1):           # never further than the hole is wide
+            if pockets[k].contains(across(p - d * t, d)):
+                return p - d * (t + 0.4)
+        return p - d * 0.6
+
+    def outer_end(q, d):
+        """Go out from q (on the outside surface) until the hole's whole width is clear of it."""
+        for t in np.arange(0.0, 10.0, 0.1):
+            if not shape.intersects(across(q + d * t, d)):
+                return q + d * (t + 0.5)
+        return q + d * 10.0
+
+    def straight_out(target):
+        """Hole from the hollow point nearest `target` to the nearest outside point."""
+        best = None
+        for k, pts in enumerate(pocket_pts):
+            i = int(np.argmin(np.linalg.norm(pts - target, axis=1)))
+            d = float(np.linalg.norm(pts[i] - target))
+            if best is None or d < best[0]:
+                best = (d, k, pts[i])
+        _, k, p = best
+        # square to the wall: a hollow point and an outside point that are each other's
+        # nearest, so the hole meets both surfaces head on
+        for _ in range(8):
+            q = out_pts[out_tree.query(p)[1]]
+            p_next = pocket_pts[k][pocket_trees[k].query(q)[1]]
+            if np.allclose(p_next, p):
+                break
+            p = p_next
+        d = (q - p) / max(np.linalg.norm(q - p), 1e-9)
+        return k, inner_end(k, p, d), outer_end(q, d), float(np.linalg.norm(q - p))
+
+    def through_cheek(centre, target):
+        """Hole across the hollow and out through the far (cheek) wall, away from `centre`."""
+        k, p, _, _ = straight_out(target)
+        d = p + 0.0 - centre
+        d = d / max(np.linalg.norm(d), 1e-9)
+        far = [t for t in _ray_hits(centre, d, pockets[k].exterior)]
+        if len(far) < 2:
+            return None
+        start = centre + d * (far[0] + far[-1]) / 2              # middle of the hollow
+        outs = [t for r in outside for t in _ray_hits(centre, d, r) if t > far[-1]]
+        if not outs:
+            return None
+        return k, start, outer_end(centre + d * min(outs), d), float(min(outs) - far[-1])
+
+    # the open back of the arch: the longest edge of the outline's convex hull
+    hull = np.asarray(shape.convex_hull.exterior.coords)[:-1]
+    edges = np.linalg.norm(np.roll(hull, -1, axis=0) - hull, axis=1)
+    i = int(np.argmax(edges))
+    a, b = hull[i], hull[(i + 1) % len(hull)]
+    if shape.distance(Point((a + b) / 2)) > 1.0:                 # an arch: the mouth is open
+        far_pt = out_pts[np.argmax(np.linalg.norm(out_pts - (a + b) / 2, axis=1))]
+        centre = ((a + b) / 2 + far_pt) / 2
+        wanted = [("end", a), ("end", b), ("cheek", (a + far_pt) / 2), ("cheek", (b + far_pt) / 2)]
+    else:                                                        # no open mouth: the two far ends
+        pts = np.asarray(shape.exterior.coords) if hasattr(shape, "exterior") else out_pts
+        c = pts.mean(axis=0)
+        axis = np.linalg.svd(pts - c, full_matrices=False)[2][0]
+        t = (pts - c) @ axis
+        wanted = [("end", pts[np.argmax(t)]), ("end", pts[np.argmin(t)])]
+        centre = c
+
+    plan = []
+    for kind, target in wanted[:count]:
+        hole = straight_out(target) if kind == "end" else through_cheek(centre, target)
+        if hole is not None:
+            plan.append(hole)
+    from shapely.ops import polylabel
+    vented = {hole[0] for hole in plan}
+    for k, pk in enumerate(pockets):                             # a hole in every pocket
+        if k in vented or len(plan) >= DRAIN_MAX:
+            continue
+        mid = polylabel(pk, tolerance=0.1)                       # the widest point of the pocket
+        if pk.exterior.distance(mid) < 0.6 * size_mm:            # too narrow for a hole
+            continue
+        c = np.array(mid.coords[0])
+        _, j = out_tree.query(c)
+        d = (out_pts[j] - c) / max(np.linalg.norm(out_pts[j] - c), 1e-9)
+        inside = _ray_hits(c, d, pk.exterior)
+        wall = np.linalg.norm(out_pts[j] - c) - (inside[0] if inside else 0.0)
+        plan.append((k, c, outer_end(out_pts[j], d), float(wall)))
+        vented.add(k)
+    return plan, len(pockets)
+
+
+def add_drain_holes(cast, count, size_mm, z_base=None):
+    """Cut up to `count` drain holes through the base wall of a hollow cast, so it doesn't
+    seal against the build plate. Each hole is a half-circle arch size_mm wide, open right down
+    to the bottom edge, so resin drains from the very first printed layer. Returns (cast, info):
+    'drain_holes' (how many were cut), 'drain_at' (each hole's start inside the hollow and end
+    outside, on the base plane) and 'unvented_pockets' (parts of the hollow with no hole)."""
+    from shapely.geometry import LineString
+    count = int(max(0, min(count, DRAIN_MAX)))
+    info = {"drain_holes": 0, "drain_at": [], "unvented_pockets": 0}
+    if count == 0:
+        return cast, info
+    if z_base is None:
+        z_base = float(cast.vertices[:, 2].min())
+    plan, n_pockets = _drill_plan(cast, count, size_mm, z_base)
+    info["unvented_pockets"] = n_pockets
+    if not plan:
+        return cast, info
+    import manifold3d as mf
+
+    def solid_of(mesh):                       # full double precision, unlike trimesh's float32
+        return mf.Manifold(mf.Mesh64(vert_properties=np.asarray(mesh.vertices, np.float64),
+                                     tri_verts=np.asarray(mesh.faces, np.uint64)))
+
+    def as_mesh(body):
+        out = body.to_mesh64()
+        return trimesh.Trimesh(np.asarray(out.vert_properties)[:, :3], np.asarray(out.tri_verts),
+                               process=False)
+    body = solid_of(cast)
+    if body.status() != mf.Error.NoError:
+        return cast, info
+    # a round cutter whose centre sits just under the base plane: only its top half is in the
+    # cast, which leaves a half-circle arch with nothing under it
+    zc = z_base - 0.05
+    drills = [solid_of(trimesh.creation.cylinder(radius=size_mm / 2, sections=48,
+                                                 segment=[[*h[1], zc], [*h[2], zc]])) for h in plan]
+    tunnel = 0.5 * np.pi * (size_mm / 2) ** 2
+
+    def open_holes(mesh, which):
+        """Which of these holes are open across their whole width, hollow to outside."""
+        shape = _slice_shape(mesh, z_base + DRAIN_CHECK_MM)
+        if shape is None:
+            return []
+        half = np.sqrt((size_mm / 2) ** 2 - (DRAIN_CHECK_MM + 0.05) ** 2) * 0.9
+        return [i for i in which if shape.intersection(
+            LineString([plan[i][1], plan[i][2]]).buffer(half, cap_style="flat")).area < 0.05]
+
+    def cut_with(which):
+        """Cut these holes; (cut, mesh) if every one is clean, else None. Clean means: open
+        across its whole width, no new handle, and no more taken away than a half-circle
+        tunnel through that wall (anything more would be a groove along the inside)."""
+        cut = body - mf.Manifold.batch_boolean([drills[i] for i in which], mf.OpType.Add)
+        if cut.genus() != body.genus():
+            return None
+        allowed = sum(tunnel * (1.5 * plan[i][3] + size_mm) for i in which)
+        if body.volume() - cut.volume() > allowed:
+            return None
+        holed = as_mesh(cut)
+        return (cut, holed) if open_holes(holed, which) == list(which) else None
+
+    keep = list(range(len(plan)))
+    done = cut_with(keep)
+    if done is None:                          # find the hole(s) that didn't come out clean
+        keep = [i for i in keep if cut_with([i]) is not None]
+        done = cut_with(keep) if keep else None
+        if done is None:
+            return cast, info
+    cut, holed = done
+    shape = (len(holed.vertices), len(holed.faces))
+    euler = shape[0] - shape[1] / 2                        # closed surface: E = 3F/2
+    weld(holed)                                            # the cut leaves a few near-twin points
+    if (len(holed.vertices), len(holed.faces)) != shape and not (
+            holed.is_watertight and len(holed.vertices) - len(holed.faces) / 2 == euler):
+        return cast, info                                  # never hand back a damaged cast
+    info["volume"] = float(cut.volume())
+    info["drain_at"] = [([*map(float, plan[i][1]), zc], [*map(float, plan[i][2]), zc]) for i in keep]
+    info["drain_holes"] = len(keep)
+    info["unvented_pockets"] = n_pockets - len({plan[i][0] for i in keep})
+    return holed, info
 
 
 # ---------------------------------------------------------------- printability
@@ -670,29 +1065,100 @@ def repair_cast(mesh):
     return m
 
 
-def make_cast(scan, base_mm, trim_mm, smooth_mm, hollow_mm=0, inner_smooth_mm=3.0, progress=None):
+def _sound(report):
+    return report["watertight"] and report["winding_ok"]
+
+
+def _try_repair(mesh, report):
+    """One automatic repair attempt if the mesh isn't sound: (mesh, report, repaired)."""
+    if _sound(report):
+        return mesh, report, False
+    fixed = repair_cast(mesh)
+    fixed_report = check_cast(fixed)
+    if fixed_report["watertight"]:
+        return fixed, fixed_report, True
+    return mesh, report, False
+
+
+def _solid_stage(scan, base_mm, trim_mm, smooth_mm, progress, cache, repair=False):
+    """build_cast (then one repair attempt if `repair`), kept in `cache` for this scan and
+    these settings. Returns (solid, report, repaired); the solid is the caller's own copy."""
+    key = None
+    if cache is not None:
+        key = (_fingerprint(scan), float(base_mm), float(trim_mm), float(smooth_mm), repair)
+        if cache.get("solid_key") == key:
+            solid, report, repaired = cache["solid"]
+            if progress is not None:
+                progress(1.0, "Solid cast ready")
+            return solid.copy(), dict(report), repaired
+    solid, report = build_cast(scan, base_mm, trim_mm, smooth_mm, progress, with_report=True)
+    repaired = False
+    if repair:
+        solid, report, repaired = _try_repair(solid, report)
+    if cache is not None:
+        cache.clear()                              # a new solid: nothing measured on the old one fits
+        cache["solid_key"], cache["solid"] = key, (solid, dict(report), repaired)
+        solid = solid.copy()
+    return solid, report, repaired
+
+
+def _fingerprint(mesh):
+    import hashlib
+    d = hashlib.blake2b(digest_size=16)
+    d.update(np.ascontiguousarray(mesh.vertices).tobytes())
+    d.update(np.ascontiguousarray(mesh.faces).tobytes())
+    return d.hexdigest()
+
+
+def make_cast(scan, base_mm, trim_mm, smooth_mm, hollow_mm=0, inner_smooth_mm=3.0, progress=None,
+              drain_holes=0, drain_mm=4.0, cache=None):
     """build_cast + watertight check, with one automatic repair attempt.
     hollow_mm > 0 makes a hollow cast with walls that thick, open underneath;
-    inner_smooth_mm rounds its inside (see hollow_out).
+    inner_smooth_mm rounds its inside (see hollow_out); drain_holes (up to 4) of drain_mm across
+    are drilled through its base wall (see add_drain_holes). Solid casts get no holes.
     Returns (solid, report); report['repaired'] says whether a repair was needed.
-    report['hollow'] says whether the cast is hollow."""
+    report['hollow'] says whether the cast is hollow.
+
+    cache: optional dict kept by the caller for one jaw between builds. The solid cast is
+    kept in it (for this exact scan and base settings), and for hollow casts the measured
+    wall too, so changing only later settings skips the steps before them. The casts come
+    out exactly as without it."""
     if hollow_mm and hollow_mm > 0:
         def part(lo, hi):
             if progress is None:
                 return None
             return lambda f, msg: progress(lo + (hi - lo) * f, "Solid cast ready" if msg == "Done" else msg)
-        solid, report = build_cast(scan, base_mm, trim_mm, smooth_mm, part(0, 0.4), with_report=True)
-        solid = hollow_out(solid, hollow_mm, inner_smooth_mm, part(0.4, 0.95))
-        report = orient_faces(solid)
+        # close small gaps in the scan (a missing triangle or two) before hollowing, so the
+        # hollow shell and its drain holes are built on a sound cast
+        solid, report, fixed_solid = _solid_stage(scan, base_mm, trim_mm, smooth_mm,
+                                                  part(0, 0.4), cache, repair=True)
+        z_base = float(solid.vertices[:, 2].min())
+        shell_key = (float(hollow_mm), float(inner_smooth_mm or 0))
+        if cache is not None and cache.get("shell_key") == shell_key:
+            shell, shell_report, fixed_shell = cache["shell"]       # only the holes changed
+            solid, report = shell.copy(), dict(shell_report)
+        else:
+            solid = hollow_out(solid, hollow_mm, inner_smooth_mm, part(0.4, 0.92), cache=cache)
+            solid, report, fixed_shell = _try_repair(solid, orient_faces(solid))
+            if cache is not None:
+                cache["shell_key"], cache["shell"] = shell_key, (solid, dict(report), fixed_shell)
+                solid = solid.copy()
+        drain = {"drain_holes": 0, "drain_at": [], "unvented_pockets": 0}
+        repaired = fixed_solid or fixed_shell
+        if drain_holes and _sound(report):
+            if progress is not None:
+                progress(0.94, "Cutting drain holes")
+            solid, drain = add_drain_holes(solid, drain_holes, drain_mm, z_base)
+            if "volume" in drain:            # the cutter's output is closed and oriented outwards
+                report["volume"] = drain.pop("volume")
         if progress is not None:
             progress(1.0, "Done")
     else:
-        solid, report = build_cast(scan, base_mm, trim_mm, smooth_mm, progress, with_report=True)
-    report["repaired"] = False
-    if not (report["watertight"] and report["winding_ok"]):
-        fixed = repair_cast(solid)
-        fixed_report = check_cast(fixed)
-        if fixed_report["watertight"]:
-            solid, report = fixed, dict(fixed_report, repaired=True)
+        solid, report, repaired = _solid_stage(scan, base_mm, trim_mm, smooth_mm, progress,
+                                               cache, repair=True)
+        drain = {"drain_holes": 0, "drain_at": [], "unvented_pockets": 0}
+    solid, report, fixed_now = _try_repair(solid, report)
+    report = dict(report, repaired=repaired or fixed_now)
     report["hollow"] = bool(hollow_mm and hollow_mm > 0)
+    report.update(drain)
     return solid, report

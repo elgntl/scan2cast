@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from PySide6 import QtWidgets
 
 import scan2cast as app
 import scan2cast_core as core
@@ -104,10 +105,10 @@ def test_both_jaws_are_read_at_the_same_time(window, monkeypatch):
 def test_wall_thickness_only_counts_when_hollow_is_ticked(window):
     window.hollow_cb.setChecked(False)
     assert window.params()[3] == 0
-    assert not window.wall.isEnabled()
+    assert not window.wall.isVisibleTo(window)
     window.hollow_cb.setChecked(True)
     window.wall.setValue(2.5)
-    assert window.wall.isEnabled()
+    assert window.wall.isVisibleTo(window) and window.wall.isEnabled()
     assert window.params()[3] == 2.5
 
 
@@ -145,12 +146,62 @@ def test_look_underneath_turns_the_camera_to_the_other_side(window):
 
 def test_inside_smoothing_setting(window):
     assert window.inner_smooth.value() == 3.0
-    assert not window.inner_smooth.isEnabled()
+    assert not window.inner_smooth.isVisibleTo(window)
     window.hollow_cb.setChecked(True)
-    assert window.inner_smooth.isEnabled()
+    assert window.inner_smooth.isVisibleTo(window) and window.inner_smooth.isEnabled()
     window.inner_smooth.setValue(4.5)
     assert window.params()[4] == 4.5
     _generate_and_wait(window)
     window.inner_smooth.setValue(1.0)
     window.generate()
     assert window._thread is not None             # a changed setting builds again
+
+
+# ---------------------------------------------------------------- drain holes
+
+def test_drain_hole_settings_and_defaults(window):
+    assert window.drain_cb.isChecked()                            # on by default
+    assert window.drain_count.value() == 2
+    assert (window.drain_count.minimum(), window.drain_count.maximum()) == (1, 4)
+    assert window.drain_size.value() == 4.0
+    for w in (window.drain_cb, window.drain_count, window.drain_size):
+        assert not w.isVisibleTo(window)                          # only for hollow casts
+    window.hollow_cb.setChecked(True)
+    for w in (window.drain_cb, window.drain_count, window.drain_size):
+        assert w.isVisibleTo(window) and w.isEnabled()
+    window.drain_count.setValue(3)
+    window.drain_size.setValue(2.0)
+    assert window.params()[5:] == (3, 2.0)
+
+
+def test_no_drain_holes_when_unticked_or_solid(window):
+    window.hollow_cb.setChecked(False)
+    assert window.params()[5] == 0
+    window.hollow_cb.setChecked(True)
+    window.drain_cb.setChecked(False)
+    assert window.params()[5] == 0
+    assert not window.drain_count.isEnabled()
+
+
+def test_status_says_how_many_drain_holes(window):
+    window.hollow_cb.setChecked(True)
+    _generate_and_wait(window)
+    assert window.reports["lower"]["drain_holes"] == 2
+    assert "2 drain holes" in window.status.text()
+    window.drain_count.setValue(1)
+    window.generate()
+    assert window._thread is not None                             # a changed setting builds again
+
+
+def test_hollow_settings_and_their_labels_hide_again_when_unticked(window):
+    labels = ("Wall thickness", "Max inside smoothing", "Number of holes", "Hole size")
+
+    def shown():
+        return {l.text() for l in window.findChildren(QtWidgets.QLabel)
+                if l.text() in labels and l.isVisibleTo(window)}
+
+    assert shown() == set()
+    window.hollow_cb.setChecked(True)
+    assert shown() == set(labels)
+    window.hollow_cb.setChecked(False)
+    assert shown() == set() and not window.drain_cb.isVisibleTo(window)

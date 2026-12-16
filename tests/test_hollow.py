@@ -274,3 +274,100 @@ def test_narrow_front_cast_is_sound(narrow_front, r):
     assert narrow_front[f"report{r}"]["watertight"]
     assert _after_stl_save(narrow_front[r]).is_watertight
     assert thinnest_wall(narrow_front["solid"], narrow_front[r]) > WALL - 0.15
+
+
+# ---------------------------------------------------------------- the bottom ring
+
+def _flat_bottom_area(mesh, z_base):
+    tri = mesh.vertices[mesh.faces]
+    flat = np.all(np.abs(tri[:, :, 2] - z_base) < 1e-5, axis=1)
+    return float(mesh.area_faces[flat].sum())
+
+
+def _clean(scan):
+    scan.merge_vertices()                         # as opening a scan file does
+    scan.update_faces(scan.nondegenerate_faces())
+    scan.remove_unreferenced_vertices()
+    return scan
+
+
+@pytest.mark.parametrize("cut_at", [-12.0, -14.0, -16.0])
+def test_bottom_ring_never_folds_over_itself(cut_at):
+    """Ends cut off with sharp corners: the flat ring closing the bottom must lie flat, one
+    layer thick: no bigger than the solid cast's footprint, and no triangle over another."""
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    scan = _clean(real_shaped_arch().slice_plane([cut_at, 0, 0], [1, 0, 0]))
+    solid, _ = core.make_cast(scan, 8, 0, 4)
+    hollow, report = core.make_cast(scan, 8, 0, 4, hollow_mm=WALL)
+    z_base = solid.vertices[:, 2].min()
+    assert report["watertight"]
+    ring = _flat_bottom_area(hollow, z_base)
+    assert ring < _flat_bottom_area(solid, z_base)
+    tri = hollow.vertices[hollow.faces]
+    flat = tri[np.all(np.abs(tri[:, :, 2] - z_base) < 1e-5, axis=1)]
+    covered = unary_union([Polygon(t[:, :2]) for t in flat]).area
+    assert ring == pytest.approx(covered, rel=1e-3)          # summed area = covered area
+
+
+def test_rounding_stops_once_nothing_more_can_reach_the_bottom():
+    hollow = np.ones((6, 4, 4), bool)
+    kept = hollow.copy()
+    nothing = np.zeros_like(hollow)
+    assert not core._can_still_reach_bottom(hollow, kept, nothing, 2, 1.0, 0.5)   # all kept
+    kept[:] = False
+    kept[2:] = True                       # the bottom two layers are still waiting...
+    assert not core._can_still_reach_bottom(hollow, kept, nothing, 2, 1.0, 0.5)   # ...but too close
+    assert core._can_still_reach_bottom(hollow, kept, nothing, 2, 0.4, 0.5)       # far enough
+
+
+@pytest.mark.parametrize("fill", [0.0, 0.3, 0.98, 1.0])
+def test_fast_distance_matches_scipy(fill):
+    from scipy.ndimage import distance_transform_edt
+    mask = np.random.default_rng(1).random((20, 30, 25)) < fill
+    assert np.allclose(core._distance(mask, 0.15), distance_transform_edt(mask, sampling=0.15), atol=1e-5)
+
+
+def test_cached_rebuilds_match_full_builds_and_skip_finished_steps(monkeypatch):
+    scan = real_shaped_arch()
+    calls = {"solid": 0, "wall": 0}
+    real_build, real_measure = core.build_cast, core._measure_depth
+
+    def counted_build(*a, **k):
+        calls["solid"] += 1
+        return real_build(*a, **k)
+
+    def counted_measure(*a, **k):
+        calls["wall"] += 1
+        return real_measure(*a, **k)
+
+    monkeypatch.setattr(core, "build_cast", counted_build)
+    monkeypatch.setattr(core, "_measure_depth", counted_measure)
+    cache = {}
+    settings = [dict(hollow_mm=2.0, inner_smooth_mm=3.0, drain_holes=2),
+                dict(hollow_mm=2.0, inner_smooth_mm=3.0, drain_holes=4),    # holes only
+                dict(hollow_mm=2.0, inner_smooth_mm=1.5, drain_holes=4),    # inside smoothing
+                dict(hollow_mm=2.5, inner_smooth_mm=1.5, drain_holes=4),    # wall
+                dict(hollow_mm=0)]                                          # solid again
+    for kw in settings:
+        cached, rep_c = core.make_cast(scan, 8, 0, 4, cache=cache, **kw)
+        full, rep_f = core.make_cast(scan, 8, 0, 4, **kw)
+        assert np.array_equal(cached.vertices, full.vertices)
+        assert np.array_equal(cached.faces, full.faces)
+        assert {k: v for k, v in rep_c.items() if k != "drain_at"} == \
+               {k: v for k, v in rep_f.items() if k != "drain_at"}
+    # with the cache: the solid once (hollow or not), the wall once per wall thickness.
+    # The uncached builds add one solid per setting and one wall per hollow setting.
+    assert calls["solid"] == 1 + len(settings)
+    assert calls["wall"] == 2 + 4
+
+
+def test_cache_is_not_reused_for_a_different_scan():
+    cache = {}
+    a = real_shaped_arch()
+    core.make_cast(a, 8, 0, 4, cache=cache, hollow_mm=2.0)
+    b = a.copy()
+    b.vertices = b.vertices * 1.05
+    cached, _ = core.make_cast(b, 8, 0, 4, cache=cache, hollow_mm=2.0)
+    full, _ = core.make_cast(b, 8, 0, 4, hollow_mm=2.0)
+    assert np.array_equal(cached.vertices, full.vertices)

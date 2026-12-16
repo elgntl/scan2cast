@@ -5,6 +5,8 @@ trimesh==5.2.2
 networkx==3.7          # needed by trimesh for scan edges and face orientation
 shapely==2.2.0         # needed by trimesh for the trim cut
 mapbox_earcut==2.1.0
+manifold3d==4.0.0      # cutting drain holes in hollow casts
+edt==3.1.2             # fast 3D distances for hollow casts, on all CPU threads
 PySide6==6.12.0
 pyvista==0.49.2
 pyvistaqt==0.14.1

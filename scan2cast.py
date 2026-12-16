@@ -172,9 +172,10 @@ def use_all_threads_in_libraries(n=core.THREADS):
     return n
 
 
-def build_all(jobs, params, progress, should_stop=lambda: False, workers=None):
+def build_all(jobs, params, progress, should_stop=lambda: False, workers=None, caches=None):
     """Build every cast. jobs: role -> teeth-up scan. progress(percent, text).
-    Arches are built at the same time on separate threads (workers=1: one after another)."""
+    Arches are built at the same time on separate threads (workers=1: one after another).
+    caches: optional role -> dict, kept between builds so finished steps are reused."""
     roles = list(jobs)
     n = len(roles)
     if workers is None:
@@ -197,8 +198,13 @@ def build_all(jobs, params, progress, should_stop=lambda: False, workers=None):
 
     def one(role):
         try:
-            return core.make_cast(jobs[role], *params,
-                                  progress=lambda f, msg: step(role, f, msg))
+            # base, trim, smooth[, wall, inside smoothing, drain holes, hole size]
+            defaults = (0, 3.0, 0, 4.0)          # solid, 3 mm, no drain holes, 4 mm
+            base, trim, smooth, wall, inner, holes, hole_mm = (*params, *defaults[len(params) - 3:])
+            return core.make_cast(jobs[role], base, trim, smooth, wall, inner,
+                                  progress=lambda f, msg: step(role, f, msg),
+                                  drain_holes=holes, drain_mm=hole_mm,
+                                  cache=None if caches is None else caches.setdefault(role, {}))
         except BaseException:
             failed.set()          # stop the other arch too
             raise
@@ -216,9 +222,9 @@ class CastWorker(QtCore.QObject):
     failed = QtCore.Signal(str)
     cancelled = QtCore.Signal()
 
-    def __init__(self, jobs, params):
+    def __init__(self, jobs, params, caches=None):
         super().__init__()
-        self.jobs, self.params, self._stop = jobs, params, False
+        self.jobs, self.params, self.caches, self._stop = jobs, params, caches, False
 
     def stop(self):
         self._stop = True
@@ -226,7 +232,8 @@ class CastWorker(QtCore.QObject):
     @QtCore.Slot()
     def run(self):
         try:
-            result = build_all(self.jobs, self.params, self.progress.emit, lambda: self._stop)
+            result = build_all(self.jobs, self.params, self.progress.emit, lambda: self._stop,
+                               caches=self.caches)
         except core.Cancelled:
             self.cancelled.emit()
         except Exception as e:  # noqa: BLE001
@@ -337,6 +344,9 @@ class Window(QtWidgets.QMainWindow):
         self.cast_local = {}   # role -> cast with teeth up / base down (print orientation)
         self.reports = {}      # role -> watertight report of its cast
         self._built_params = None  # settings the current casts were built with
+        # per jaw: the solid cast and measured wall from the last build, reused when only later
+        # settings change (each is tied to its exact scan, so a changed scan never reuses them)
+        self._stage_caches = {}
         self.flip_extra = False
         self._thread = None
         self._build_ui()
@@ -460,15 +470,41 @@ class Window(QtWidgets.QMainWindow):
                                                  "Narrow parts (like the front) automatically use a smaller ball,\n"
                                                  "so the hollow continues all the way round.\n"
                                                  "The wall only gets thicker where it rounds, never thinner. 0 = no rounding.")
-        for w in (self.wall, self.inner_smooth):
-            w.setEnabled(False)
-            self.hollow_cb.toggled.connect(w.setEnabled)
         wall_row = QtWidgets.QFormLayout()
         wall_row.setLabelAlignment(QtCore.Qt.AlignLeft)
         wall_row.addRow("Wall thickness", self.wall)
         wall_row.addRow("Max inside smoothing", self.inner_smooth)
+        self.drain_cb = QtWidgets.QCheckBox("Drain holes")
+        self.drain_cb.setChecked(True)
+        self.drain_cb.setToolTip("Cut small half-circle arches through the base wall of a hollow cast,\n"
+                                 "open right down to the bottom edge, so it doesn't seal against the\n"
+                                 "build plate like a suction cup. Resin drains from the first layer.")
+        self.drain_count = QtWidgets.QSpinBox()
+        self.drain_count.setRange(1, core.DRAIN_MAX)
+        self.drain_count.setValue(2)
+        self.drain_count.setToolTip("How many drain holes (1-4). 2 = one at each back end of the arch;\n"
+                                    "3 and 4 add holes on the cheek side, halfway to the front.\n"
+                                    "A separate part of the hollow that none of them reaches\n"
+                                    "gets a hole of its own (up to 4 in all).")
+        self.drain_size = self._spin(1.5, 4, 4, "How wide each drain hole is at the bottom (1.5-4 mm).\n"
+                                                  "It is a half circle, so it is half as tall.")
+        drain_row = QtWidgets.QFormLayout()
+        drain_row.setLabelAlignment(QtCore.Qt.AlignLeft)
+        drain_row.addRow("Number of holes", self.drain_count)
+        drain_row.addRow("Hole size", self.drain_size)
+        self.drain_cb.toggled.connect(self._update_drain_controls)
+        self._update_drain_controls()
+        # settings that only apply to hollow casts: shown only while Hollow cast is ticked
+        self.hollow_box = QtWidgets.QWidget()
+        box = QtWidgets.QVBoxLayout(self.hollow_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.addLayout(wall_row)
+        box.addWidget(self.drain_cb)
+        box.addLayout(drain_row)
+        self.hollow_box.setVisible(self.hollow_cb.isChecked())
+        self.hollow_cb.toggled.connect(self.hollow_box.setVisible)
         lay.addWidget(self.hollow_cb)
-        lay.addLayout(wall_row)
+        lay.addWidget(self.hollow_box)
         self.b_gen = QtWidgets.QPushButton("Generate casts", objectName="primary")
         self.b_gen.setToolTip("Close each loaded scan into a cast with a flat base,\n"
                               "then check that it is watertight (printable).")
@@ -549,7 +585,8 @@ class Window(QtWidgets.QMainWindow):
              "The teeth and gums from the scan are never changed."),
             (self.hollow_cb, "Hollow cast",
              "Makes each cast a shell, open underneath, instead of solid: it prints with much "
-             "less resin. The outside (teeth, gums, base wall) stays exactly the same.<br><br>"
+             "less resin. The outside (teeth, gums, base wall) stays exactly the same. "
+             "Its settings appear below it once it's ticked.<br><br>"
              "<b>Wall thickness</b> sets how thick the shell is. 2 mm is sturdy; thinner saves "
              "more resin.<br><br>"
              "<b>Max inside smoothing</b> rounds the inside so it doesn't copy the teeth, like a ball "
@@ -557,8 +594,12 @@ class Window(QtWidgets.QMainWindow):
              "automatically use a smaller ball, so the hollow continues all the way round. The wall "
              "only gets thicker where it rounds, never thinner. 0 keeps an even wall that follows "
              "the teeth.<br><br>"
-             "Tip: when printing flat on the build plate, liquid resin is trapped inside. "
-             "Drain it and rinse the inside well."),
+             "<b>Drain holes</b> are small half-circle arches cut through the base wall, open right "
+             "down to the bottom edge, so resin drains from the very first printed layer. Printed "
+             "flat on the build plate, a hollow cast would otherwise seal like a suction cup and "
+             "trap liquid resin. 2 holes (one at each back end) is the default; 3 and "
+             "4 add holes on the cheek side. A part of the hollow none of them reaches gets its own "
+             "hole. Rinse the inside well after printing."),
             (self.b_gen, "Generate casts",
              "Builds the casts. A progress window shows how far along it is; you can cancel it.<br><br>"
              f"Each cast is then checked: <span style='color:{C_OK}'>✔ watertight</span> means it is "
@@ -675,6 +716,12 @@ class Window(QtWidgets.QMainWindow):
                     badge += " (auto-repaired)"
                 size = " × ".join(f"{x:.1f}" for x in c.extents)
                 kind = "hollow" if r.get("hollow") else "solid"
+                n = r.get("drain_holes", 0)
+                if n:
+                    kind += f" · {n} drain hole{'s' if n > 1 else ''}"
+                if r.get("unvented_pockets"):
+                    kind += (f" · <span style='color:{C_BAD}'>{r['unvented_pockets']} part(s) of the "
+                             "hollow have no drain hole</span>")
                 lines.append(f"<b>{role.title()} cast</b>: {badge}<br>{kind} · {size} mm")
             else:
                 lines.append(f"<b>{role.title()} cast</b>: <span style='color:{C_BAD}'>✖ not "
@@ -755,6 +802,7 @@ class Window(QtWidgets.QMainWindow):
     @guard
     def clear_all(self):
         self.raw, self.paths, self.scans, self.cast_local, self.reports = {}, {}, {}, {}, {}
+        self._stage_caches = {}    # a running build keeps its own reference
         self.flip_extra = False
         self.render()
         self.refresh_status()
@@ -780,11 +828,17 @@ class Window(QtWidgets.QMainWindow):
         self.plotter.render()
 
     # ---- casting (in a background thread, with a progress window)
+    def _update_drain_controls(self, *_):
+        for w in (self.drain_count, self.drain_size):
+            w.setEnabled(self.drain_cb.isChecked())
+
     def params(self):
         hollow = self.hollow_cb.isChecked()
         wall = self.wall.value() if hollow else 0
         inner = self.inner_smooth.value() if hollow else 0
-        return self.base.value(), self.trim.value(), self.smooth.value(), wall, inner
+        holes = self.drain_count.value() if hollow and self.drain_cb.isChecked() else 0
+        return (self.base.value(), self.trim.value(), self.smooth.value(), wall, inner,
+                holes, self.drain_size.value())
 
     def jobs(self):
         # work in a teeth-up frame for both arches
@@ -816,7 +870,10 @@ class Window(QtWidgets.QMainWindow):
         self.progress.setValue(0)
 
         self._thread = QtCore.QThread(self)
-        self._worker = CastWorker(self.jobs(), self.params())
+        jobs = self.jobs()
+        for role in set(self._stage_caches) - set(jobs):
+            del self._stage_caches[role]           # that jaw was removed: free its memory
+        self._worker = CastWorker(jobs, self.params(), self._stage_caches)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self._on_progress)
