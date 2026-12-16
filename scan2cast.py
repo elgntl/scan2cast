@@ -10,16 +10,20 @@ Run:
 import functools
 import os
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
-import numpy as np
-import pyvista as pv
-import trimesh
-from pyvistaqt import QtInteractor
-from PySide6 import QtCore, QtGui, QtWidgets
-
+# Imported first on purpose: it tells the numeric libraries to use every CPU thread,
+# which only works before numpy is loaded.
 import scan2cast_core as core
 
-APP_NAME = "ELGNTL Scan2Cast"
+import numpy as np  # noqa: E402
+import pyvista as pv  # noqa: E402
+import trimesh  # noqa: E402
+from pyvistaqt import QtInteractor  # noqa: E402
+from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
+
+APP_NAME = "Scan2Cast"
 SCAN_COLORS = {"upper": "#cfdcea", "lower": "#e6d9c0"}
 CAST_COLORS = {"upper": "#dbe8f5", "lower": "#f4ecd8"}
 OTHER = {"upper": "lower", "lower": "upper"}
@@ -115,16 +119,54 @@ def guard(fn):
     return wrapper
 
 
-def build_all(jobs, params, progress, should_stop=lambda: False):
-    """Build every cast. jobs: role -> teeth-up scan. progress(percent, text)."""
-    out, n = {}, len(jobs)
-    for i, (role, scan) in enumerate(jobs.items()):
-        def step(f, msg, i=i, role=role):
-            if should_stop():
-                raise core.Cancelled()
-            progress(int(round(100 * (i + f) / n)), f"{role.title()} arch: {msg}")
-        out[role] = core.make_cast(scan, *params, progress=step)
-    return out
+def use_all_threads_in_libraries(n=core.THREADS):
+    """Give the 3D view (VTK) and Qt's own worker pool every CPU thread."""
+    try:
+        from vtkmodules.vtkCommonCore import vtkSMPTools
+        vtkSMPTools.SetBackend("STDThread")    # VTK starts on its one-thread backend
+        vtkSMPTools.Initialize(n)
+    except Exception:  # noqa: BLE001 - older VTK without SMP tools: keep its default
+        pass
+    QtCore.QThreadPool.globalInstance().setMaxThreadCount(n)
+    return n
+
+
+def build_all(jobs, params, progress, should_stop=lambda: False, workers=None):
+    """Build every cast. jobs: role -> teeth-up scan. progress(percent, text).
+    Arches are built at the same time on separate threads (workers=1: one after another)."""
+    roles = list(jobs)
+    n = len(roles)
+    if workers is None:
+        workers = min(n, core.THREADS)
+    done = dict.fromkeys(roles, 0.0)
+    lock = threading.Lock()
+    shown = [-1]
+    failed = threading.Event()
+
+    def step(role, f, msg):
+        if should_stop() or failed.is_set():
+            raise core.Cancelled()
+        with lock:
+            done[role] = f
+            pct = int(round(100 * sum(done.values()) / n))
+            if pct < shown[0]:
+                return
+            shown[0] = pct
+        progress(pct, f"{role.title()} arch: {msg}")
+
+    def one(role):
+        try:
+            return core.make_cast(jobs[role], *params,
+                                  progress=lambda f, msg: step(role, f, msg))
+        except BaseException:
+            failed.set()          # stop the other arch too
+            raise
+
+    if workers <= 1 or n <= 1:
+        return {role: one(role) for role in roles}
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cast") as pool:
+        futures = {role: pool.submit(one, role) for role in roles}
+        return {role: futures[role].result() for role in roles}
 
 
 class CastWorker(QtCore.QObject):
@@ -247,6 +289,7 @@ class Window(QtWidgets.QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.resize(1300, 880)
+        self.threads = use_all_threads_in_libraries()
         self.raw = {}          # role -> scan exactly as exported by the scanner
         self.paths = {}        # role -> file it came from
         self.scans = {}        # role -> scan in the shared aligned frame (bite position)
@@ -527,6 +570,8 @@ class Window(QtWidgets.QMainWindow):
         lines = []
         if not has:
             lines.append("Open the upper and/or lower scan to begin.")
+            lines.append(f"<span style='color:{C_MUTED}'>Using all {self.threads} processor "
+                         "threads.</span>")
         elif len(self.scans) == 2:
             d = self.scans["upper"].vertices.mean(0) - self.scans["lower"].vertices.mean(0)
             if np.linalg.norm(d[:2]) > 15:

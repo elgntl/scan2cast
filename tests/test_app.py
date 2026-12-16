@@ -8,7 +8,7 @@ from conftest import horseshoe
 def test_build_all_reports_percent_across_both_arches():
     seen = []
     out = app.build_all({"upper": horseshoe(), "lower": horseshoe()}, (8, 0, 4),
-                        lambda pct, text: seen.append((pct, text)))
+                        lambda pct, text: seen.append((pct, text)), workers=1)
     pcts = [p for p, _ in seen]
     assert pcts == sorted(pcts) and pcts[-1] == 100
     assert any(p == 50 for p in pcts)                  # upper done = halfway
