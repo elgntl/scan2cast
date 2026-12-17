@@ -4,8 +4,8 @@ A vibe-coded desktop app that turns 3D intraoral scans into printable dental cas
 
 Open the upper and/or lower arch scan, press **Generate casts** and export watertight STL files. They are ready for your slicer, with a flat base and the bite between the arches kept.
 
-![Scan2Cast main window with an upper and lower cast](docs/screenshot.png)
-<sub>Screenshot made with synthetic demo scans, not patient data.</sub>
+![Scan2Cast with an upper and a lower cast](docs/hero.png)
+<sub>For these pictures the scan files were renamed `Smith_UpperJaw.ply` and `Smith_LowerJaw.ply`.</sub>
 
 ---
 
@@ -24,7 +24,44 @@ Open the upper and/or lower arch scan, press **Generate casts** and export water
 - **Hollow casts that save resin.** Tick **Hollow cast** to get a shell with even walls (1.5–5 mm, default 2 mm), open underneath. The outside stays exactly the same. Drain holes (1–4, default 2) stop it sealing against the build plate.
 - **Text on the casts.** Write a patient name, a case number or any sentence, in English or Arabic, raised or engraved. Drag it anywhere on the upper cast, the lower cast or both. It's part of the exported STL.
 - **Two export orientations:** print-ready (base flat on the build plate, teeth up) or the closed-bite position.
-  <br><img src="docs/screenshot2.png" alt="the final cast made by the software" width="640">
+
+## A quick tour
+
+### From an open scan to a closed cast
+
+Your scanner exports an open, ragged shell. Scan2Cast closes it with a clean wall and a flat base. The teeth and gums stay exactly as scanned, and so does the bite between the arches.
+
+<img src="docs/before-after.png" alt="An open scan on the left, the finished closed cast on the right" width="900">
+
+### Hollow casts that save resin
+
+Tick **Hollow cast** and each cast becomes a shell with an even wall (2 mm by default), open underneath. Small half-circle drain holes at the two back ends let resin flow in and out while it prints. Here the lower cast is seen from below, with the upper hidden, next to the settings that appear.
+
+<img src="docs/hollow.png" alt="A hollow lower cast seen from below, with its drain holes, next to the hollow settings" width="900">
+
+Cut in half, the wall is easy to see:
+
+<img src="docs/hollow-cutaway.png" alt="A hollow cast cut in half, showing the even wall" width="700">
+
+### Text on the casts
+
+Write a name, a case number or anything else, in English or Arabic, raised or engraved. Drag it anywhere on either cast, or place it with the buttons. The selected text has a blue frame.
+
+<img src="docs/text.png" alt="The Text on casts panel, with raised and engraved text on the casts" width="900">
+
+<img src="docs/text-closeups.png" alt="Close-ups of raised Arabic text and engraved English text" width="900">
+
+### Ready for your slicer
+
+Export gives one STL per cast, with the text merged in. These are the exported files loaded back in, each standing on its flat base.
+
+<img src="docs/export.png" alt="The two exported casts standing on a build plate" width="800">
+
+### Built-in tutorial
+
+A guided tour explains every control the first time you open the app. Press **?** to see it again.
+
+<img src="docs/tutorial.png" alt="The built-in tutorial explaining the Text on casts panel" width="900">
 
 ## Install
 
