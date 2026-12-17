@@ -47,7 +47,12 @@ QPushButton#primary:disabled {{ background: #2b4a75; color: #9bb4d6; }}
 QPushButton#help {{ border-radius: 14px; min-width: 28px; max-width: 28px;
                     min-height: 28px; max-height: 28px; padding: 0; font-weight: 700; }}
 QDoubleSpinBox {{ min-width: 90px; min-height: 26px; }}
-QCheckBox {{ spacing: 8px; }}
+QCheckBox, QRadioButton {{ spacing: 8px; }}
+QLineEdit {{ background: #11151c; border: 1px solid {C_LINE}; border-radius: 6px; padding: 6px; }}
+QListWidget {{ background: #11151c; border: 1px solid {C_LINE}; border-radius: 6px; }}
+QListWidget::item {{ padding: 4px; }}
+QListWidget::item:selected {{ background: {C_ACCENT}; color: white; }}
+QPushButton:checked {{ background: {C_ACCENT}; color: white; }}
 QScrollBar:vertical {{ background: {C_BG}; width: 10px; margin: 0; }}
 QScrollBar::handle:vertical {{ background: {C_LINE}; border-radius: 5px; min-height: 30px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
@@ -113,6 +118,8 @@ import numpy as np  # noqa: E402
 import pyvista as pv  # noqa: E402
 import trimesh  # noqa: E402
 from pyvistaqt import QtInteractor  # noqa: E402
+
+import scan2cast_text_ui as text_ui  # noqa: E402
 
 
 # ---------------------------------------------------------------- helpers
@@ -512,8 +519,15 @@ class Window(QtWidgets.QMainWindow):
         lay.addWidget(self.b_gen)
         panel.addWidget(self.card_set)
 
-        # 3. export
-        self.card_exp, lay = self._card(3, "Export")
+        # 3. text on the casts
+        self.card_text, lay = self._card(3, "Text on casts")
+        self.text = text_ui.TextController(self, to_pv, CAST_COLORS)
+        lay.addWidget(self.text.panel)
+        self.plotter.interactor.installEventFilter(self.text)
+        panel.addWidget(self.card_text)
+
+        # 4. export
+        self.card_exp, lay = self._card(4, "Export")
         self.print_cb = QtWidgets.QCheckBox("Print orientation (base flat, teeth up)")
         self.print_cb.setChecked(False)
         self.print_cb.setToolTip("On: each cast is saved standing on its base at height 0, ready to print.\n"
@@ -605,6 +619,13 @@ class Window(QtWidgets.QMainWindow):
              f"Each cast is then checked: <span style='color:{C_OK}'>✔ watertight</span> means it is "
              f"a closed solid and ready to print. <span style='color:{C_BAD}'>✖ not watertight</span> "
              "means it has gaps (shown as red lines in the 3D view)."),
+            (self.card_text, "Text on casts",
+             "Write a name, a case number or any sentence on your casts, in English or Arabic.<br><br>"
+             "Press <b>Add text</b>, type, and pick <b>Upper</b>, <b>Lower</b> or <b>Both</b>. "
+             "To move it, <b>drag</b> it on the cast (hold it near the edge of the view and the cast turns), press <b>Click on the cast to place</b>, use one "
+             "of the ready spots (Front, Back, Left, Right) or nudge it with the arrows.<br><br>"
+             "<b>Raised</b> letters stick out; <b>Engraved</b> letters are cut in. The text is part of "
+             "the STL when you export."),
             (self.print_cb, "Print orientation",
              "On: each cast stands on its base, ready for your slicer.<br>"
              "Off: casts are saved in the closed-bite position, for articulating or checking the bite."),
@@ -638,6 +659,7 @@ class Window(QtWidgets.QMainWindow):
     def render(self, reset=True):
         visible = {"upper": self.show_upper.isChecked(), "lower": self.show_lower.isChecked()}
         self.plotter.clear()
+        self.text.view_cleared()
         self.plotter.set_background("#10141c", top="#2a3446")
         shown = 0
         for role in ("lower", "upper"):
@@ -650,9 +672,7 @@ class Window(QtWidgets.QMainWindow):
             else:
                 continue
             shown += 1
-            self.plotter.add_mesh(
-                to_pv(m), color=color, smooth_shading=True, split_sharp_edges=True,
-                ambient=0.25, diffuse=0.8, specular=0.35, specular_power=25)
+            self._add_model(role, m, color)
             if role in self.reports and not self.reports[role]["watertight"]:
                 edges = open_edges_pv(m)
                 if edges is not None:
@@ -668,12 +688,26 @@ class Window(QtWidgets.QMainWindow):
             self.plotter.add_axes(color=C_MUTED)
         except Exception:  # noqa: BLE001
             pass
+        self.text.refresh_view()
         if reset and shown:
             self.plotter.view_isometric()
             self.plotter.reset_camera()
 
-    def cast_in_bite(self, role):
-        c = self.cast_local[role]
+    def _add_model(self, role, m, color):
+        self.plotter.add_mesh(
+            to_pv(m), color=color, smooth_shading=True, split_sharp_edges=True,
+            ambient=0.25, diffuse=0.8, specular=0.35, specular_power=25,
+            name=f"model-{role}", reset_camera=False, render=False)
+
+    def show_cast(self, role):
+        """Draw one cast again as it is without text, leaving the camera where it is."""
+        shown = {"upper": self.show_upper, "lower": self.show_lower}[role].isChecked()
+        if shown and role in self.cast_local:
+            self._add_model(role, self.cast_in_bite(role), CAST_COLORS[role])
+            self.plotter.render()
+
+    def cast_in_bite(self, role, mesh=None):
+        c = self.cast_local[role] if mesh is None else mesh
         return core.flip(c) if role == "upper" else c
 
     # ---- status
@@ -690,6 +724,7 @@ class Window(QtWidgets.QMainWindow):
         self.b_save.setEnabled(bool(self.cast_local) and self._thread is None)
         self.b_flip.setEnabled(has)
         self.b_clear.setEnabled(has)
+        self.text.refresh_enabled()
 
         lines = []
         if not has:
@@ -735,6 +770,7 @@ class Window(QtWidgets.QMainWindow):
     def refresh_frame(self):
         self.scans = core.align(self.raw, self.flip_extra)
         self.cast_local, self.reports = {}, {}
+        self.text.clear()
 
     def load_files(self, files):
         """files: role -> path. Loads them, then re-aligns everything once."""
@@ -803,6 +839,7 @@ class Window(QtWidgets.QMainWindow):
     def clear_all(self):
         self.raw, self.paths, self.scans, self.cast_local, self.reports = {}, {}, {}, {}, {}
         self._stage_caches = {}    # a running build keeps its own reference
+        self.text.clear()
         self.flip_extra = False
         self.render()
         self.refresh_status()
@@ -913,6 +950,7 @@ class Window(QtWidgets.QMainWindow):
     def apply_result(self, result):
         self.cast_local = {r: v[0] for r, v in result.items()}
         self.reports = {r: v[1] for r, v in result.items()}
+        self.text.casts_changed()
         self.render()
         self._extra = ""
         self.refresh_status()
@@ -938,6 +976,18 @@ class Window(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
             if ans != QtWidgets.QMessageBox.Yes:
                 return
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            casts, problems = self.text.for_export()
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        if problems:
+            ans = QtWidgets.QMessageBox.warning(
+                self, "Some text can't be added",
+                "\n\n".join(problems) + "\n\nExport without it?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if ans != QtWidgets.QMessageBox.Yes:
+                return
         first = next(iter(self.paths.values()), "")
         suggestion = os.path.join(os.path.dirname(first), "case.stl") if first else "case.stl"
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -946,12 +996,12 @@ class Window(QtWidgets.QMainWindow):
             return
         base = path[:-4] if path.lower().endswith(".stl") else path
         saved = []
-        for role, local in self.cast_local.items():
+        for role, local in casts.items():
             if self.print_cb.isChecked():
                 out = local.copy()
                 out.apply_translation([0, 0, -out.bounds[0, 2]])   # base on z = 0
             else:
-                out = self.cast_in_bite(role)                       # closed-bite position
+                out = self.cast_in_bite(role, local)                # closed-bite position
             fn = f"{base}_{role}.stl"
             out.export(fn)
             saved.append(os.path.basename(fn))

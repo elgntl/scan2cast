@@ -22,6 +22,7 @@ Open the upper and/or lower arch scan, press **Generate casts** and export water
 - **Progress window.** Shows the percentage and current step while the casts are built, with a Cancel button.
 - **Built-in tutorial.** A guided tour explains every control the first time you open the app. Press **?** to see it again, or hover over any control for a short note.
 - **Hollow casts that save resin.** Tick **Hollow cast** to get a shell with even walls (1.5–5 mm, default 2 mm), open underneath. The outside stays exactly the same. Drain holes (1–4, default 2) stop it sealing against the build plate.
+- **Text on the casts.** Write a patient name, a case number or any sentence, in English or Arabic, raised or engraved. Drag it anywhere on the upper cast, the lower cast or both. It's part of the exported STL.
 - **Two export orientations:** print-ready (base flat on the build plate, teeth up) or the closed-bite position.
   <br><img src="docs/screenshot2.png" alt="the final cast made by the software" width="640">
 
@@ -54,7 +55,8 @@ python scan2cast.py
    - whether it is watertight
    - its volume
    - its size
-4. **Export:** press **Export STL files…** and pick a name such as `Smith.stl`. You get `Smith_upper.stl` and `Smith_lower.stl`.
+4. **Text on casts** (optional): press **+ Add text** and type. See [Writing on the casts](#writing-on-the-casts).
+5. **Export:** press **Export STL files…** and pick a name such as `Smith.stl`. You get `Smith_upper.stl` and `Smith_lower.stl`.
 
 ### Settings
 
@@ -70,6 +72,20 @@ python scan2cast.py
 | **Number of holes** | 1 to 4. 2 = one at each back end of the arch; 3 and 4 add holes on the cheek side, halfway to the front. A separate part of the hollow that none of them reaches gets a hole of its own (up to 4 in all). | 2 |
 | **Hole size** | How wide each drain hole is at the bottom, from 1.5 to 4 mm. It is a half circle, so it is half as tall. | 4 mm |
 | **Print orientation** | On: each cast stands on its base at height 0, ready to print. Off: both casts stay in the closed-bite position. | Off |
+
+### Writing on the casts
+
+| Control | What it does | Default |
+|---|---|---|
+| **Upper / Lower / Both** | Which cast the text goes on. With Both, each copy can still be moved or turned on its own. | |
+| **Position** | Drag the text with the mouse (hold it near the left or right edge of the view and the cast turns, to reach the sides and back), press **Click on the cast to place**, or use a ready spot: Front, Back, Left or Right (the patient's). | Front |
+| **Nudge** | Moves the text 0.5 mm at a time. | |
+| **Rotate** | Turns the text. | 0° |
+| **Raised / Engraved** | Letters stick out of the cast, or are cut into it. | Raised |
+| **Size** | Height of the letters, 2 to 15 mm. | 4 mm |
+| **Depth** | How far the letters stick out or cut in, 0.2 to 2 mm. | 0.6 mm |
+
+On a hollow cast, engraving always leaves at least 1 mm of wall. Text stays on the outside of the cast: it can't go underneath, inside the hollow or into a drain hole. You're warned if a text is on the teeth or over a drain hole. Texts stay in place when you Generate again, and are removed when you open another scan.
 
 ### File names that are matched automatically
 

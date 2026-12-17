@@ -16,6 +16,8 @@ pyinstaller --noconfirm --clean --windowed --onedir --name Scan2Cast ^
   --collect-all manifold3d ^
   --collect-all edt ^
   --hidden-import scan2cast_core ^
+  --hidden-import scan2cast_text ^
+  --hidden-import scan2cast_text_ui ^
   --hidden-import scipy.ndimage ^
   --hidden-import scipy.spatial ^
   scan2cast.py || goto :error

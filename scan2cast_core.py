@@ -1160,5 +1160,6 @@ def make_cast(scan, base_mm, trim_mm, smooth_mm, hollow_mm=0, inner_smooth_mm=3.
     solid, report, fixed_now = _try_repair(solid, report)
     report = dict(report, repaired=repaired or fixed_now)
     report["hollow"] = bool(hollow_mm and hollow_mm > 0)
+    report["drain_mm"] = float(drain_mm)
     report.update(drain)
     return solid, report
