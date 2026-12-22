@@ -121,6 +121,7 @@ import pyvista as pv  # noqa: E402
 import trimesh  # noqa: E402
 from pyvistaqt import QtInteractor  # noqa: E402
 
+import scan2cast_batch_ui as batch_ui  # noqa: E402
 import scan2cast_text_ui as text_ui  # noqa: E402
 
 
@@ -466,6 +467,12 @@ class Window(QtWidgets.QMainWindow):
         self.b_help.clicked.connect(self.show_tutorial)
         head.addWidget(self.b_help)
         panel.addLayout(head)
+        self.research = None
+        self.b_research = QtWidgets.QPushButton("Research mode (whole folder)…")
+        self.b_research.setToolTip("Make casts from every scan in a folder with the same settings,\n"
+                                   "and get a results table and a picture of each case.")
+        self.b_research.clicked.connect(self.open_research)
+        panel.addWidget(self.b_research)
 
         # 1. load
         self.card_load, lay = self._card(1, "Load scans")
@@ -685,6 +692,12 @@ class Window(QtWidgets.QMainWindow):
             (self.b_save, "Export",
              "Saves one STL per cast. Pick a name like <i>Smith.stl</i> and you get "
              "<i>Smith_upper.stl</i> and <i>Smith_lower.stl</i>."),
+            (self.b_research, "Research mode",
+             "Makes casts from <b>every scan in a folder</b> with one set of settings. Pick the "
+             "folder and where to save, check the settings and press <b>Start</b>.<br><br>"
+             "The results copy your subfolders and file names. You also get <b>results.csv</b> "
+             "(one line per jaw: status, size, resin volume, drain holes and notes) and a picture "
+             "of each case to look through. Your scans are never changed."),
             (self.card_view, "View",
              "Show or hide each arch, reset the camera, or <b>Look underneath</b> to see the "
              "other side (for example, inside a hollow cast). This only affects what you see."),
@@ -795,6 +808,7 @@ class Window(QtWidgets.QMainWindow):
         self.b_clear.setEnabled(has and self._thread is None)
         self.b_up.setEnabled(self._thread is None)
         self.b_lo.setEnabled(self._thread is None)
+        self.b_research.setEnabled(self._thread is None)
         self.text.refresh_enabled()
 
         lines = []
@@ -1059,6 +1073,13 @@ class Window(QtWidgets.QMainWindow):
     def _on_cancelled(self):
         self._extra = "Cast generation cancelled."
 
+    # ---- research mode (a whole folder)
+    @guard
+    def open_research(self):
+        if self.research is None or not self.research.running:
+            self.research = batch_ui.ResearchDialog(self)    # starts from the current settings
+        self.research.open()
+
     # ---- export
     @guard
     def export(self):
@@ -1163,6 +1184,8 @@ class Window(QtWidgets.QMainWindow):
                             ", ".join(html.escape(os.path.basename(fn)) for fn in data))
 
     def closeEvent(self, e):
+        if self.research is not None and self.research.running:
+            self.research.stop_and_wait()
         if self._thread is not None:
             self._worker.stop()
             self._thread.quit()

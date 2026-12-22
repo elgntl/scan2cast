@@ -24,6 +24,7 @@ Open the upper and/or lower arch scan, press **Generate casts** and export water
 - **Hollow casts that save resin.** Tick **Hollow cast** to get a shell with even walls (1.5–5 mm, default 2 mm), open underneath. The outside stays exactly the same. Drain holes (1–4, default 2) stop it sealing against the build plate.
 - **Text on the casts.** Write a patient name, a case number or any sentence, in English or Arabic, raised or engraved. Drag it anywhere on the upper cast, the lower cast or both. It's part of the exported STL.
 - **Two export orientations:** print-ready (base flat on the build plate, teeth up) or the closed-bite position.
+- **Research mode.** Cast every scan in a folder with one set of settings, and get a results table and a picture of each case. See [Research mode](#research-mode-a-whole-folder).
 
 ## A quick tour
 
@@ -137,6 +138,33 @@ When you open one jaw, Scan2Cast looks in the same folder for a file with the sa
 
 The rest of the name has to match, so `Smith_upper.stl` is never paired with `Jones_lower.stl`. You're always asked before anything extra is loaded.
 
+### Research mode (a whole folder)
+
+Press **Research mode (whole folder)…**, choose the folder with the scans and where to save, check the settings (they start from the ones in the main window) and press **Start**.
+
+- **Every scan file is used:** STL, PLY, OBJ and OFF, in the folder and its subfolders. An upper and a lower in the same folder with matching names are built together, so the bite is kept. Any other file is built on its own, including one whose name doesn't say upper or lower.
+- **Same name in two file types** (`scan1.stl` and `scan1.ply`): save both (`scan1.stl` and `scan1_ply.stl`) or only the first (STL, then PLY, OBJ, OFF).
+- **Your scans are only read.** The save folder has to be outside the scans folder.
+
+Each run makes its own dated folder:
+
+```
+run_2026-12-22_1430/
+├─ Case01/upperjaw.stl        your subfolders and file names, as .stl
+├─ Case01/lowerjaw.stl
+├─ Case02/scan1.stl
+├─ pictures/                  one picture per case, seen from above and below
+├─ results.csv                one line per jaw
+└─ settings.json              the settings used
+```
+
+`results.csv` has for each jaw: status (`ok`, `warning`, `failed` or `not built`), solid or hollow, watertight, size in mm, resin volume in ml, drain holes asked, cut and verified, time and notes. Look through the pictures and every `warning` and `failed` line before using the casts: nobody watched them being made.
+
+- A cast that can't be hollowed is saved solid and marked. A cast that isn't watertight is saved and marked. A file that can't be cast at all (broken, or already closed) is listed as `failed` with the reason.
+- **Cancel** keeps the cases already finished.
+- **Rename to Case_001, Case_002 …** keeps the real names out of the casts, table and pictures. `names_key.csv` says which is which, so keep it private.
+- Text on casts isn't added in research mode.
+
 ### 3D view controls
 
 | Action | Control |
@@ -183,7 +211,7 @@ The app is created in `dist\Scan2Cast\Scan2Cast.exe`. Zip the whole `dist\Scan2C
 5. **Drain holes (optional, hollow casts only):** the cast is sliced just above the bottom to find the hollow and the outside wall. Half-circle arches are cut straight from the hollow out through the wall, with nothing under them: first at the two back ends of the arch, then on the cheek side, each at least the minimum gap away from the others and clear of the scan. Each one is checked to run open from the hollow to the outside at four heights above the plate, and left out if it doesn't. The saved STL is read back and the holes are checked again, because added text could change them.
 6. **Check:** each cast is tested for watertightness, consistent face orientation and positive volume, and repaired automatically if needed.
 
-The geometry code is in `scan2cast_core.py`, with no GUI code. The app window is in `scan2cast.py`.
+The geometry code is in `scan2cast_core.py`, with no GUI code. The app window is in `scan2cast.py`. Research mode is in `scan2cast_batch.py` (no GUI code) and `scan2cast_batch_ui.py` (its window).
 
 ## Development
 
