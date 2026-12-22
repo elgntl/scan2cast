@@ -1,6 +1,6 @@
 # Scan2Cast
 
-A vibe-coded desktop app that turns 3D intraoral scans into printable dental casts. The steps are easy to follow and save time compared with building the base by hand.
+desktop app that turns 3D intraoral scans into printable dental casts. The steps are easy to follow and save time compared with building the base by hand.
 
 Open the upper and/or lower arch scan, press **Generate casts** and export watertight STL files. They are ready for your slicer, with a flat base and the bite between the arches kept.
 
