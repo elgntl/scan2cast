@@ -696,7 +696,7 @@ class Window(QtWidgets.QMainWindow):
              "Makes casts from <b>every scan in a folder</b> with one set of settings. Pick the "
              "folder and where to save, check the settings and press <b>Start</b>.<br><br>"
              "The results copy your subfolders and file names. You also get <b>results.csv</b> "
-             "(one line per jaw: status, size, resin volume, drain holes and notes) and a picture "
+             "(one line per jaw: status, size, drain holes and notes) and a picture "
              "of each case to look through. Your scans are never changed."),
             (self.card_view, "View",
              "Show or hide each arch, reset the camera, or <b>Look underneath</b> to see the "

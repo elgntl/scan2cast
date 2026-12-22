@@ -21,7 +21,7 @@ import scan2cast_core as core
 EXT_ORDER = (".stl", ".ply", ".obj", ".off")
 
 COLUMNS = ("folder", "scan", "jaw", "saved_as", "status", "type", "watertight", "width_mm",
-           "depth_mm", "height_mm", "volume_ml", "holes_asked", "holes_cut", "holes_verified",
+           "depth_mm", "height_mm", "holes_asked", "holes_cut", "holes_verified",
            "seconds", "notes")
 
 
@@ -307,7 +307,6 @@ def _run_case(case, settings, should_stop, run_dir, names, shown, picture_path, 
                 watertight="yes" if core._sound(report) else "no",
                 width_mm=round(float(size[0]), 2), depth_mm=round(float(size[1]), 2),
                 height_mm=round(float(size[2]), 2),
-                volume_ml=round(float(report.get("volume", 0.0)) / 1000, 3),
                 holes_asked=report.get("drain_requested", 0), holes_cut=report.get("drain_holes", 0),
                 holes_verified="yes" if report.get("drain_verified") else
                                ("no" if report.get("drain_requested") else ""),

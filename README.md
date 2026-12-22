@@ -172,7 +172,7 @@ run_2026-12-22_1430/
 └─ settings.json              the settings used
 ```
 
-`results.csv` has for each jaw: status (`ok`, `warning`, `failed` or `not built`), solid or hollow, watertight, size in mm, resin volume in ml, drain holes asked, cut and verified, time and notes. Look through the pictures and every `warning` and `failed` line before using the casts: nobody watched them being made.
+`results.csv` has for each jaw: status (`ok`, `warning`, `failed` or `not built`), solid or hollow, watertight, size in mm, drain holes asked, cut and verified, time and notes. Look through the pictures and every `warning` and `failed` line before using the casts: nobody watched them being made.
 
 - A cast that can't be hollowed is saved solid and marked. A cast that isn't watertight is saved and marked. A file that can't be cast at all (broken, or already closed) is listed as `failed` with the reason.
 - **Cancel** keeps the cases already finished.

@@ -119,7 +119,7 @@ def test_the_table_and_the_settings_describe_the_run(study, tmp_path):
     first = table[0]
     assert first["folder"] == "Case01" and first["scan"] == "upperjaw.stl" and first["jaw"] == "upper"
     assert first["status"] == "ok" and first["watertight"] == "yes"
-    assert float(first["volume_ml"]) > 1 and float(first["height_mm"]) > 6
+    assert "volume_ml" not in first and float(first["height_mm"]) > 6      # no resin figures
     saved = json.load(open(os.path.join(out.run_dir, "settings.json"), encoding="utf-8"))
     assert saved["base"] == 6.0 and saved["print_orientation"] is True
 
