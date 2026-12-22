@@ -5,7 +5,7 @@ A vibe-coded desktop app that turns 3D intraoral scans into printable dental cas
 Open the upper and/or lower arch scan, press **Generate casts** and export watertight STL files. They are ready for your slicer, with a flat base and the bite between the arches kept.
 
 ![Scan2Cast with an upper and a lower cast](docs/hero.png)
-<sub>For these pictures the scan files were renamed `Smith_UpperJaw.ply` and `Smith_LowerJaw.ply`.</sub>
+<sub>For these pictures the scan files were renamed, for example to `Smith_UpperJaw.ply` or `Case01/upperjaw.ply`.</sub>
 
 ---
 
@@ -57,6 +57,20 @@ Write a name, a case number or anything else, in English or Arabic, raised or en
 Export gives one STL per cast, with the text merged in. These are the exported files loaded back in, each standing on its flat base.
 
 <img src="docs/export.png" alt="The two exported casts standing on a build plate" width="800">
+
+### A whole folder at once: Research mode
+
+Choose a folder of scans and where to save, set the casts up once, and press **Start**. It finds the pairs, the single jaws and the files with no jaw in their name.
+
+<img src="docs/research.png" alt="The Research mode window after a run" width="480">
+
+Each run saves your subfolders and file names, with one line per jaw in `results.csv`. These are its main columns:
+
+<img src="docs/research-results.png" alt="The results table of a run and the files it saved" width="800">
+
+It also draws a picture of every case, from above and below, so you can look through a big run quickly:
+
+<img src="docs/research-picture.png" alt="The picture of one case, both casts from above and from below" width="900">
 
 ### Built-in tutorial
 
