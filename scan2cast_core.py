@@ -840,126 +840,192 @@ def _slice_shape(mesh, z):
     return None if shape is None or shape.is_empty else shape
 
 
-def _drill_plan(cast, count, size_mm, z_base):
-    """Where to cut: a list of (pocket, 2D start, 2D end, wall mm) running from inside the
-    hollow out through the wall, judged just above the bottom, plus how many pockets there are.
+DRAIN_GAP_MM = 8.0  # design spacing for the flat-base prototype, not a material limit
+SCAN_BUFFER_MM = 0.50
 
-    Holes go, in this order: the two back ends of the arch, then the cheek side of each half
-    halfway to the front. Each runs from inside the hollow straight out through the wall.
-    A pocket of the hollow that none of them reaches gets its own hole, up to DRAIN_MAX in all.
+
+def _drain_section(mesh, z):
+    """Slice just the triangles that cross the test plane."""
+    heights = np.asarray(mesh.vertices)[:, 2][mesh.faces]
+    use = (heights.min(1) <= z + 1e-6) & (heights.max(1) >= z - 1e-6)
+    if not use.any():
+        return None
+    return _slice_shape(mesh.submesh([use], append=True, repair=False), z)
+
+
+def _test_heights(d):
+    return sorted(set([0.05, DRAIN_CHECK_MM, 0.25 * d, 0.4 * d]))
+
+
+def _drain_sections(mesh, z_base, size):
+    return [(h, _drain_section(mesh, z_base + h)) for h in _test_heights(size)]
+
+
+def _pockets(section):
+    from shapely.geometry import Polygon
+    if section is None:
+        return []
+    return [Polygon(r) for g in getattr(section, "geoms", [section])
+            if g.geom_type == 'Polygon' for r in g.interiors if Polygon(r).area > 1e-5]
+
+
+def _open_path(slices, start, end, size):
+    """Sample a 90%-width corridor, including both ends. No fluid-flow claim."""
+    from shapely.geometry import LineString
+    axis = LineString([start[:2], end[:2]])
+    for h, material in slices:
+        if material is None:
+            return False
+        radius = 0.90 * np.sqrt(max(0.0, (size / 2)**2 - (h + 0.05)**2))
+        if radius <= 0 or material.intersection(axis.buffer(radius, cap_style="flat")).area > 0.005:
+            return False
+    return True
+
+
+def verify_vents(mesh, info):
+    """Verify the actual output in print coordinates, after every geometry change."""
+    n = info.get("drain_holes", 0)
+    if not n or n != len(info.get("drain_at", [])) or info.get("unvented_pockets", 0):
+        return False
+    size = info["drain_mm"]
+    sections = _drain_sections(mesh, float(mesh.bounds[0, 2]), size)
+    if any(s is None or any(p.area > 0.05 for p in _pockets(s)) for _, s in sections[:2]):
+        return False
+    return all(_open_path(sections, a, b, size) for a, b in info["drain_at"])
+
+
+def _drill_plan(cast, count, size_mm, z_base, gap_mm=DRAIN_GAP_MM, scan=None):
+    """Flat-plate notches. Select outer wall sites by sector, then find short crossings.
+    A gap is the minimum between swept tools, not the distance between exit points.
     """
-    from scipy.spatial import cKDTree
-    from shapely.geometry import Point, Polygon
-    shape = _slice_shape(cast, z_base + DRAIN_CHECK_MM)
-    if shape is None:
-        return [], 0
-    parts = list(getattr(shape, "geoms", [shape]))
-    pockets = [Polygon(r) for g in parts for r in g.interiors if Polygon(r).area > 1.0]
+    from shapely.geometry import LineString, Point
+    from shapely.ops import nearest_points
+    shape = _drain_section(cast, z_base + DRAIN_CHECK_MM)
+    pockets = _pockets(shape)
     if not pockets:
         return [], 0
-    outside = [g.exterior for g in parts]
-    out_pts = np.vstack([_ring_points(r) for r in outside])
-    out_tree = cKDTree(out_pts)
-    pocket_pts = [_ring_points(pk.exterior) for pk in pockets]
-    pocket_trees = [cKDTree(pts) for pts in pocket_pts]
-    from shapely.geometry import LineString
-    half = size_mm / 2 + 0.3                      # the hole's half width, with a little to spare
-
-    def across(c, d):
-        """The hole's full width at point c, for a hole running along d."""
-        side = np.array([-d[1], d[0]]) * half
-        return LineString([c - side, c + side])
-
-    def inner_end(k, p, d):
-        """Go in from p (on the hollow's edge) until the hole's whole width is in the hollow,
-        so no strip of wall is left where the inside wall isn't square to the hole."""
-        for t in np.arange(0.0, size_mm, 0.1):           # never further than the hole is wide
-            if pockets[k].contains(across(p - d * t, d)):
-                return p - d * (t + 0.4)
-        return p - d * 0.6
-
-    def outer_end(q, d):
-        """Go out from q (on the outside surface) until the hole's whole width is clear of it."""
-        for t in np.arange(0.0, 10.0, 0.1):
-            if not shape.intersects(across(q + d * t, d)):
-                return q + d * (t + 0.5)
-        return q + d * 10.0
-
-    def straight_out(target):
-        """Hole from the hollow point nearest `target` to the nearest outside point."""
-        best = None
-        for k, pts in enumerate(pocket_pts):
-            i = int(np.argmin(np.linalg.norm(pts - target, axis=1)))
-            d = float(np.linalg.norm(pts[i] - target))
-            if best is None or d < best[0]:
-                best = (d, k, pts[i])
-        _, k, p = best
-        # square to the wall: a hollow point and an outside point that are each other's
-        # nearest, so the hole meets both surfaces head on
-        for _ in range(8):
-            q = out_pts[out_tree.query(p)[1]]
-            p_next = pocket_pts[k][pocket_trees[k].query(q)[1]]
-            if np.allclose(p_next, p):
-                break
-            p = p_next
-        d = (q - p) / max(np.linalg.norm(q - p), 1e-9)
-        return k, inner_end(k, p, d), outer_end(q, d), float(np.linalg.norm(q - p))
-
-    def through_cheek(centre, target):
-        """Hole across the hollow and out through the far (cheek) wall, away from `centre`."""
-        k, p, _, _ = straight_out(target)
-        d = p + 0.0 - centre
-        d = d / max(np.linalg.norm(d), 1e-9)
-        far = [t for t in _ray_hits(centre, d, pockets[k].exterior)]
-        if len(far) < 2:
-            return None
-        start = centre + d * (far[0] + far[-1]) / 2              # middle of the hollow
-        outs = [t for r in outside for t in _ray_hits(centre, d, r) if t > far[-1]]
-        if not outs:
-            return None
-        return k, start, outer_end(centre + d * min(outs), d), float(min(outs) - far[-1])
-
-    # the open back of the arch: the longest edge of the outline's convex hull
+    parts = [g for g in getattr(shape, "geoms", [shape]) if g.geom_type == "Polygon"]
+    samples = np.vstack([_ring_points(g.exterior, .45)[:-1] for g in parts])
     hull = np.asarray(shape.convex_hull.exterior.coords)[:-1]
-    edges = np.linalg.norm(np.roll(hull, -1, axis=0) - hull, axis=1)
-    i = int(np.argmax(edges))
-    a, b = hull[i], hull[(i + 1) % len(hull)]
-    if shape.distance(Point((a + b) / 2)) > 1.0:                 # an arch: the mouth is open
-        far_pt = out_pts[np.argmax(np.linalg.norm(out_pts - (a + b) / 2, axis=1))]
-        centre = ((a + b) / 2 + far_pt) / 2
-        wanted = [("end", a), ("end", b), ("cheek", (a + far_pt) / 2), ("cheek", (b + far_pt) / 2)]
-    else:                                                        # no open mouth: the two far ends
-        pts = np.asarray(shape.exterior.coords) if hasattr(shape, "exterior") else out_pts
-        c = pts.mean(axis=0)
-        axis = np.linalg.svd(pts - c, full_matrices=False)[2][0]
-        t = (pts - c) @ axis
-        wanted = [("end", pts[np.argmax(t)]), ("end", pts[np.argmin(t)])]
-        centre = c
+    vec = np.roll(hull, -1, axis=0) - hull
+    idx = int(np.argmax(np.linalg.norm(vec, axis=1)))
+    a, b = hull[idx], hull[(idx+1) % len(hull)]
+    mid = (a+b) / 2
+    side = (b-a) / np.linalg.norm(b-a)
+    front = np.array([-side[1], side[0]])
+    if (samples-mid).mean(0) @ front < 0:
+        front = -front
+    arch = shape.distance(Point(mid)) > 1.0
+    if not arch:
+        mid = samples.mean(0)
+        side, front = np.linalg.svd(samples-mid, full_matrices=False)[2]
+    x, y = (samples-mid) @ side, (samples-mid) @ front
+    span = max(float(y.max()), 1e-6)
+    radius = size_mm/2
+    # A bounding-box test is deliberately conservative. Reject a cut if a low
+    # scan triangle may be within 0.5 mm of its envelope, even at a thin base.
+    blockers = None
+    if scan is not None:
+        v, f = np.asarray(scan.vertices), np.asarray(scan.faces)
+        low = v[:, 2] <= z_base + radius - .05 + SCAN_BUFFER_MM
+        if low.any():
+            tris = v[f[low[f].any(1)], :2]
+            blockers = (tris.min(1), tris.max(1))
 
-    plan = []
-    for kind, target in wanted[:count]:
-        hole = straight_out(target) if kind == "end" else through_cheek(centre, target)
-        if hole is not None:
-            plan.append(hole)
-    from shapely.ops import polylabel
-    vented = {hole[0] for hole in plan}
-    for k, pk in enumerate(pockets):                             # a hole in every pocket
-        if k in vented or len(plan) >= DRAIN_MAX:
+    plan, axes, used = [], [], set()
+    def candidate(i, k, direction):
+        q = samples[i]
+        pk = pockets[k]
+        p = np.array(nearest_points(Point(q), pk.exterior)[1].coords[0])
+        thickness = float(np.linalg.norm(q-p))
+        if not 0.1 < thickness < 12:
+            return None
+        d = (q-p)/thickness
+        if direction is not None and d @ direction < .45:
+            return None
+        across = np.array([-d[1],d[0]])*(radius+.16)
+        # Inner and outer ends must clear the entire mouth of this notch.
+        # Refuse a different wall, a grazing path or a path that crosses twice.
+        start = end = None
+        for t in np.arange(.5, size_mm+1.1, .3):
+            u = p-d*t
+            if pk.contains(LineString([u-across,u+across])):
+                start = u
+                break
+        if start is None:
+            return None
+        for t in np.arange(.5, size_mm+1.1, .3):
+            u = q+d*t
+            if not shape.intersects(LineString([u-across,u+across])):
+                end = u
+                break
+        if end is None:
+            return None
+        axis = LineString([start,end])
+        if any(axis.distance(other) < size_mm+gap_mm for other in axes):
+            return None
+        if blockers is not None:
+            pad = radius + SCAN_BUFFER_MM
+            inside = ((blockers[1] >= np.minimum(start,end)-pad) &
+                      (blockers[0] <= np.maximum(start,end)+pad)).all(1)
+            if inside.any():
+                return None
+        for t in (0., .96, -.96):
+            wall = shape.intersection(LineString([start+t*across,end+t*across]))
+            if wall.geom_type != "LineString" or wall.is_empty or wall.length > 1.65*thickness+.7:
+                return None
+        return (k, start, end, thickness), axis
+
+    def place(region, priority, direction=None, only=None):
+        index = np.flatnonzero(region)
+        for i in index[np.argsort(priority[index], kind='stable')]:
+            if any(ax.distance(Point(samples[i])) < size_mm+gap_mm for ax in axes):
+                continue
+            if only is None:
+                k = min(range(len(pockets)), key=lambda j: pockets[j].distance(Point(samples[i])))
+            else:
+                k = only
+            choice = candidate(i, k, direction)
+            if choice is not None:
+                hole, axis = choice
+                plan.append(hole)
+                axes.append(axis)
+                used.add(k)
+                return True
+        return False
+
+    # Rear pair. For a closed outline use two opposite ends of its major axis.
+    for sign in (-1.,1.):
+        if len(plan) >= min(2, count):
+            break
+        if arch:
+            target = a if sign < 0 else b
+            region = (sign*x>0) & (y < .31*span)
+            place(region, np.linalg.norm(samples-target,axis=1), -front)
+        else:
+            place(sign*x>0, -sign*x+.25*np.abs(y), sign*side)
+
+    # Cover separate cavities before adding optional openings. Never crowd a site
+    # or silently reduce the specified width to reach a requested count.
+    for k, pk in enumerate(pockets):
+        if k in used or len(plan)>=DRAIN_MAX:
             continue
-        mid = polylabel(pk, tolerance=0.1)                       # the widest point of the pocket
-        if pk.exterior.distance(mid) < 0.6 * size_mm:            # too narrow for a hole
-            continue
-        c = np.array(mid.coords[0])
-        _, j = out_tree.query(c)
-        d = (out_pts[j] - c) / max(np.linalg.norm(out_pts[j] - c), 1e-9)
-        inside = _ray_hits(c, d, pk.exterior)
-        wall = np.linalg.norm(out_pts[j] - c) - (inside[0] if inside else 0.0)
-        plan.append((k, c, outer_end(out_pts[j], d), float(wall)))
-        vented.add(k)
+        centre = np.asarray(pk.representative_point().coords[0])
+        place(np.ones(len(x),bool),np.linalg.norm(samples-centre,axis=1),only=k)
+    for sign in (-1.,1.):
+        if len(plan)>=count:
+            break
+        if arch:
+            # Mid-flank strip, measured perpendicular to the opening of the U.
+            # Choose outward-facing cheek wall, never a ray back toward a heel.
+            region=(sign*x>0)&(y>=.32*span)&(y<=.72*span)
+            place(region, np.abs(y-.52*span)-.35*sign*x,sign*side)
+        else:
+            place(sign*y>0, -sign*y+.25*np.abs(x), sign*front)
     return plan, len(pockets)
 
 
-def add_drain_holes(cast, count, size_mm, z_base=None):
+def add_drain_holes(cast, count, size_mm, z_base=None, gap_mm=DRAIN_GAP_MM, scan=None):
     """Cut up to `count` drain holes through the base wall of a hollow cast, so it doesn't
     seal against the build plate. Each hole is a half-circle arch size_mm wide, open right down
     to the bottom edge, so resin drains from the very first printed layer. Returns (cast, info):
@@ -968,11 +1034,16 @@ def add_drain_holes(cast, count, size_mm, z_base=None):
     from shapely.geometry import LineString
     count = int(max(0, min(count, DRAIN_MAX)))
     info = {"drain_holes": 0, "drain_at": [], "unvented_pockets": 0}
+    if not np.isfinite(gap_mm) or gap_mm < 0 or not 1.5 <= size_mm <= 4:
+        raise ValueError("Check drain size and spacing.")
+    info.update(drain_requested=count, drain_mm=float(size_mm), drain_gap_mm=float(gap_mm),
+                drain_verified=False, drain_pockets=None)
     if count == 0:
         return cast, info
     if z_base is None:
         z_base = float(cast.vertices[:, 2].min())
-    plan, n_pockets = _drill_plan(cast, count, size_mm, z_base)
+    plan, n_pockets = _drill_plan(cast, count, size_mm, z_base, gap_mm, scan)
+    info["drain_pockets"] = n_pockets
     info["unvented_pockets"] = n_pockets
     if not plan:
         return cast, info
@@ -998,19 +1069,15 @@ def add_drain_holes(cast, count, size_mm, z_base=None):
 
     def open_holes(mesh, which):
         """Which of these holes are open across their whole width, hollow to outside."""
-        shape = _slice_shape(mesh, z_base + DRAIN_CHECK_MM)
-        if shape is None:
-            return []
-        half = np.sqrt((size_mm / 2) ** 2 - (DRAIN_CHECK_MM + 0.05) ** 2) * 0.9
-        return [i for i in which if shape.intersection(
-            LineString([plan[i][1], plan[i][2]]).buffer(half, cap_style="flat")).area < 0.05]
+        sections = _drain_sections(mesh, z_base, size_mm)
+        return [i for i in which if _open_path(sections, plan[i][1], plan[i][2], size_mm)]
 
     def cut_with(which):
         """Cut these holes; (cut, mesh) if every one is clean, else None. Clean means: open
         across its whole width, no new handle, and no more taken away than a half-circle
         tunnel through that wall (anything more would be a groove along the inside)."""
         cut = body - mf.Manifold.batch_boolean([drills[i] for i in which], mf.OpType.Add)
-        if cut.genus() != body.genus():
+        if cut.status() != mf.Error.NoError or cut.is_empty() or cut.genus() != body.genus():
             return None
         allowed = sum(tunnel * (1.5 * plan[i][3] + size_mm) for i in which)
         if body.volume() - cut.volume() > allowed:
@@ -1032,10 +1099,16 @@ def add_drain_holes(cast, count, size_mm, z_base=None):
     if (len(holed.vertices), len(holed.faces)) != shape and not (
             holed.is_watertight and len(holed.vertices) - len(holed.faces) / 2 == euler):
         return cast, info                                  # never hand back a damaged cast
-    info["volume"] = float(cut.volume())
+    if not _sound(check_cast(holed)):
+        return cast, info
+    axes = [LineString([plan[i][1], plan[i][2]]) for i in keep]
+    bounds = [one.distance(two)-size_mm for j, one in enumerate(axes) for two in axes[j+1:]]
+    info["drain_clearance_mm"] = min(bounds, default=None)
+    info["volume"] = float(holed.volume)
     info["drain_at"] = [([*map(float, plan[i][1]), zc], [*map(float, plan[i][2]), zc]) for i in keep]
     info["drain_holes"] = len(keep)
     info["unvented_pockets"] = n_pockets - len({plan[i][0] for i in keep})
+    info["drain_verified"] = verify_vents(holed, info)
     return holed, info
 
 
@@ -1066,7 +1139,7 @@ def repair_cast(mesh):
 
 
 def _sound(report):
-    return report["watertight"] and report["winding_ok"]
+    return bool(report["watertight"] and report["winding_ok"] and np.isfinite(report["volume"]) and report["volume"] > 0)
 
 
 def _try_repair(mesh, report):
@@ -1075,7 +1148,7 @@ def _try_repair(mesh, report):
         return mesh, report, False
     fixed = repair_cast(mesh)
     fixed_report = check_cast(fixed)
-    if fixed_report["watertight"]:
+    if _sound(fixed_report):
         return fixed, fixed_report, True
     return mesh, report, False
 
@@ -1111,7 +1184,7 @@ def _fingerprint(mesh):
 
 
 def make_cast(scan, base_mm, trim_mm, smooth_mm, hollow_mm=0, inner_smooth_mm=3.0, progress=None,
-              drain_holes=0, drain_mm=4.0, cache=None):
+              drain_holes=0, drain_mm=4.0, cache=None, drain_gap_mm=DRAIN_GAP_MM):
     """build_cast + watertight check, with one automatic repair attempt.
     hollow_mm > 0 makes a hollow cast with walls that thick, open underneath;
     inner_smooth_mm rounds its inside (see hollow_out); drain_holes (up to 4) of drain_mm across
@@ -1132,6 +1205,8 @@ def make_cast(scan, base_mm, trim_mm, smooth_mm, hollow_mm=0, inner_smooth_mm=3.
         # hollow shell and its drain holes are built on a sound cast
         solid, report, fixed_solid = _solid_stage(scan, base_mm, trim_mm, smooth_mm,
                                                   part(0, 0.4), cache, repair=True)
+        if not _sound(report):
+            raise ValueError("The solid could not be closed and oriented. Repair the scan before hollowing.")
         z_base = float(solid.vertices[:, 2].min())
         shell_key = (float(hollow_mm), float(inner_smooth_mm or 0))
         if cache is not None and cache.get("shell_key") == shell_key:
@@ -1148,7 +1223,7 @@ def make_cast(scan, base_mm, trim_mm, smooth_mm, hollow_mm=0, inner_smooth_mm=3.
         if drain_holes and _sound(report):
             if progress is not None:
                 progress(0.94, "Cutting drain holes")
-            solid, drain = add_drain_holes(solid, drain_holes, drain_mm, z_base)
+            solid, drain = add_drain_holes(solid, drain_holes, drain_mm, z_base, drain_gap_mm, scan)
             if "volume" in drain:            # the cutter's output is closed and oriented outwards
                 report["volume"] = drain.pop("volume")
         if progress is not None:
@@ -1162,4 +1237,10 @@ def make_cast(scan, base_mm, trim_mm, smooth_mm, hollow_mm=0, inner_smooth_mm=3.
     report["hollow"] = bool(hollow_mm and hollow_mm > 0)
     report["drain_mm"] = float(drain_mm)
     report.update(drain)
+    if report["hollow"]:
+        report.setdefault("drain_verified", False)
+        report.setdefault("drain_requested", int(drain_holes))
+        report.setdefault("drain_pockets", None)
+        if fixed_now:
+            report["drain_verified"] = verify_vents(solid, report)
     return solid, report

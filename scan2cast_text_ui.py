@@ -322,6 +322,8 @@ class TextController(QtCore.QObject):
 
     def clear(self):
         self.items, self.index = [], -1
+        self.panel.text_edit.clear()
+        self.panel.message.clear()
         self._looks.clear()
         self._cuts.clear()
         self._merged.clear()
@@ -515,7 +517,7 @@ class TextController(QtCore.QObject):
             try:
                 warnings += tx.check_label(self.surface(role), it.label(role), role,
                                            scan_points=self._scan(role), drains=drains,
-                                           drain_mm=self.w.drain_size.value())
+                                           drain_mm=self._drains(role)[1])
             except tx.TextError as e:
                 errors.append(str(e))
         self._say(warnings, errors)
@@ -644,10 +646,10 @@ class TextController(QtCore.QObject):
     # ---- merging in the background
     def _merge_key(self, role):
         parts = []
-        for it in self.items:
-            if role in it.places:
+        for n, it in enumerate(self.items):
+            if role in it.places:     # the position is part of the key: results are filed by it
                 p = it.places[role]
-                parts.append((it.text, it.style, it.size, it.depth, p.angle, p.anchor.tobytes()))
+                parts.append((n, it.text, it.style, it.size, it.depth, p.angle, p.anchor.tobytes()))
         return (id(self.w.cast_local.get(role)), tuple(parts))
 
     def merged_cast(self, role):
@@ -693,8 +695,8 @@ class TextController(QtCore.QObject):
         role, key, future = self._job
         self._job = None
         mesh, said = future.result()
-        self._merged[role] = (key, mesh, said)
         if role in self.w.cast_local and key == self._merge_key(role):
+            self._merged[role] = (key, mesh, said)      # only keep a result that is still current
             self._describe()
 
     def _tick(self):

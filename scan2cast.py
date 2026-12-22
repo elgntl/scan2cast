@@ -8,6 +8,8 @@ Run:
     python scan2cast.py
 """
 import functools
+import html
+import io
 import os
 import sys
 import threading
@@ -167,6 +169,33 @@ def guard(fn):
     return wrapper
 
 
+def write_group(files):
+    """Write several files as one set: all of them, or none. files: path -> bytes.
+    If one fails, a file this call made is removed again and a file it replaced is put back."""
+    before, touched = {}, []
+    try:
+        for path, data in files.items():
+            path = os.fspath(path)
+            before[path] = None
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    before[path] = f.read()
+            with open(path, "wb") as f:
+                touched.append(path)
+                f.write(data)
+    except BaseException:
+        for path in touched:
+            try:
+                if before[path] is None:
+                    os.remove(path)
+                else:
+                    with open(path, "wb") as f:
+                        f.write(before[path])
+            except OSError:
+                pass
+        raise
+
+
 def use_all_threads_in_libraries(n=core.THREADS):
     """Give the 3D view (VTK) and Qt's own worker pool every CPU thread."""
     try:
@@ -179,7 +208,8 @@ def use_all_threads_in_libraries(n=core.THREADS):
     return n
 
 
-def build_all(jobs, params, progress, should_stop=lambda: False, workers=None, caches=None):
+def build_all(jobs, params, progress, should_stop=lambda: False, workers=None, caches=None,
+              drain_gap_mm=core.DRAIN_GAP_MM):
     """Build every cast. jobs: role -> teeth-up scan. progress(percent, text).
     Arches are built at the same time on separate threads (workers=1: one after another).
     caches: optional role -> dict, kept between builds so finished steps are reused."""
@@ -210,7 +240,7 @@ def build_all(jobs, params, progress, should_stop=lambda: False, workers=None, c
             base, trim, smooth, wall, inner, holes, hole_mm = (*params, *defaults[len(params) - 3:])
             return core.make_cast(jobs[role], base, trim, smooth, wall, inner,
                                   progress=lambda f, msg: step(role, f, msg),
-                                  drain_holes=holes, drain_mm=hole_mm,
+                                  drain_holes=holes, drain_mm=hole_mm, drain_gap_mm=drain_gap_mm,
                                   cache=None if caches is None else caches.setdefault(role, {}))
         except BaseException:
             failed.set()          # stop the other arch too
@@ -220,7 +250,19 @@ def build_all(jobs, params, progress, should_stop=lambda: False, workers=None, c
         return {role: one(role) for role in roles}
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cast") as pool:
         futures = {role: pool.submit(one, role) for role in roles}
-        return {role: futures[role].result() for role in roles}
+        results, error = {}, None
+        for role, future in futures.items():
+            try:
+                results[role] = future.result()
+            except core.Cancelled:
+                continue                 # one arch stopping because the other failed is not the cause
+            except Exception as e:  # noqa: BLE001
+                error = error or e
+        if error is not None:
+            raise error                  # the real error wins over a cancellation it caused
+        if len(results) != n or should_stop():
+            raise core.Cancelled()
+        return results
 
 
 class CastWorker(QtCore.QObject):
@@ -229,8 +271,9 @@ class CastWorker(QtCore.QObject):
     failed = QtCore.Signal(str)
     cancelled = QtCore.Signal()
 
-    def __init__(self, jobs, params, caches=None):
+    def __init__(self, jobs, params, caches=None, gap=core.DRAIN_GAP_MM):
         super().__init__()
+        self.gap = gap
         self.jobs, self.params, self.caches, self._stop = jobs, params, caches, False
 
     def stop(self):
@@ -240,7 +283,7 @@ class CastWorker(QtCore.QObject):
     def run(self):
         try:
             result = build_all(self.jobs, self.params, self.progress.emit, lambda: self._stop,
-                               caches=self.caches)
+                               caches=self.caches, drain_gap_mm=self.gap)
         except core.Cancelled:
             self.cancelled.emit()
         except Exception as e:  # noqa: BLE001
@@ -350,7 +393,7 @@ class Window(QtWidgets.QMainWindow):
         self.scans = {}        # role -> scan in the shared aligned frame (bite position)
         self.cast_local = {}   # role -> cast with teeth up / base down (print orientation)
         self.reports = {}      # role -> watertight report of its cast
-        self._built_params = None  # settings the current casts were built with
+        self._built_settings = None  # settings the current casts were built with
         # per jaw: the solid cast and measured wall from the last build, reused when only later
         # settings change (each is tied to its exact scan, so a changed scan never reuses them)
         self._stage_caches = {}
@@ -495,10 +538,15 @@ class Window(QtWidgets.QMainWindow):
                                     "gets a hole of its own (up to 4 in all).")
         self.drain_size = self._spin(1.5, 4, 4, "How wide each drain hole is at the bottom (1.5-4 mm).\n"
                                                   "It is a half circle, so it is half as tall.")
+        self.drain_gap = self._spin(2, 25, core.DRAIN_GAP_MM,
+                                    "The smallest free space between two drain holes (2-25 mm), so they\n"
+                                    "are never cut next to each other. If there is no room for the\n"
+                                    "number you asked for, fewer holes are cut.")
         drain_row = QtWidgets.QFormLayout()
         drain_row.setLabelAlignment(QtCore.Qt.AlignLeft)
         drain_row.addRow("Number of holes", self.drain_count)
         drain_row.addRow("Hole size", self.drain_size)
+        drain_row.addRow("Min. gap between", self.drain_gap)
         self.drain_cb.toggled.connect(self._update_drain_controls)
         self._update_drain_controls()
         # settings that only apply to hollow casts: shown only while Hollow cast is ticked
@@ -566,6 +614,11 @@ class Window(QtWidgets.QMainWindow):
 
         # status
         self.card_status, lay = self._card(None, "Status")
+        for spin in (self.base, self.trim, self.smooth, self.wall, self.inner_smooth,
+                     self.drain_count, self.drain_size, self.drain_gap):
+            spin.valueChanged.connect(self._mark_stale)
+        for cb in (self.drain_cb, self.hollow_cb):
+            cb.toggled.connect(self._mark_stale)
         self.status = QtWidgets.QLabel(wordWrap=True)
         self.status.setTextFormat(QtCore.Qt.RichText)
         lay.addWidget(self.status)
@@ -711,19 +764,37 @@ class Window(QtWidgets.QMainWindow):
         return core.flip(c) if role == "upper" else c
 
     # ---- status
+    def _settings(self):
+        """Everything that changes the casts: the settings the user can see."""
+        params = self.params()
+        return params, (self.drain_gap.value() if params[5] else None)
+
+    def _stale(self):
+        """True when the casts on screen were built with other settings than the ones now set."""
+        return bool(self.cast_local and self._built_settings is not None
+                    and self._settings() != self._built_settings)
+
+    def _mark_stale(self, *_):
+        if self.cast_local:
+            self.refresh_status()
+
     def refresh_status(self, extra=""):
         for role, lbl in (("upper", self.lbl_up), ("lower", self.lbl_lo)):
             if role in self.scans:
-                name = os.path.basename(self.paths.get(role, ""))
+                name = html.escape(os.path.basename(self.paths.get(role, "")))
                 lbl.setText(f"<span style='color:{C_OK}'>●</span> {name} · "
                             f"{len(self.scans[role].faces):,} faces")
             else:
                 lbl.setText(f"<span style='color:{C_MUTED}'>○ not loaded</span>")
         has = bool(self.scans)
         self.b_gen.setEnabled(has and self._thread is None)
-        self.b_save.setEnabled(bool(self.cast_local) and self._thread is None)
-        self.b_flip.setEnabled(has)
-        self.b_clear.setEnabled(has)
+        stale = self._stale()
+        self.b_save.setEnabled(bool(self.cast_local) and self._thread is None and not stale)
+        self.b_gen.setText("Regenerate before export" if stale else "Generate casts")
+        self.b_flip.setEnabled(has and self._thread is None)
+        self.b_clear.setEnabled(has and self._thread is None)
+        self.b_up.setEnabled(self._thread is None)
+        self.b_lo.setEnabled(self._thread is None)
         self.text.refresh_enabled()
 
         lines = []
@@ -745,7 +816,7 @@ class Window(QtWidgets.QMainWindow):
             if role not in self.cast_local:
                 continue
             c, r = self.cast_local[role], self.reports[role]
-            if r["watertight"]:
+            if core._sound(r):
                 badge = f"<span style='color:{C_OK}'>✔ watertight</span>"
                 if r["repaired"]:
                     badge += " (auto-repaired)"
@@ -754,6 +825,12 @@ class Window(QtWidgets.QMainWindow):
                 n = r.get("drain_holes", 0)
                 if n:
                     kind += f" · {n} drain hole{'s' if n > 1 else ''}"
+                if r.get("hollow") and r.get("drain_requested", 0):
+                    wanted = r["drain_requested"]
+                    if n != wanted:
+                        kind += f" · <b>asked for {wanted}, cut {n}</b>"
+                    if not r.get("drain_verified"):
+                        kind += f"<br><span style='color:{C_WARN}'>Drain holes not verified as open</span>"
                 if r.get("unvented_pockets"):
                     kind += (f" · <span style='color:{C_BAD}'>{r['unvented_pockets']} part(s) of the "
                              "hollow have no drain hole</span>")
@@ -762,6 +839,9 @@ class Window(QtWidgets.QMainWindow):
                 lines.append(f"<b>{role.title()} cast</b>: <span style='color:{C_BAD}'>✖ not "
                              f"watertight</span> ({r['open_edges']} open edges, shown in red). "
                              "Try more smoothing, a different trim height, or repair the scan.")
+        if stale:
+            lines.append(f"<span style='color:{C_WARN}'><b>Settings changed.</b> "
+                         "Press Regenerate before you export.</span>")
         if extra:
             lines.append(extra)
         self.status.setText("<br><br>".join(lines))
@@ -821,6 +901,19 @@ class Window(QtWidgets.QMainWindow):
             self, f"Open {role} arch", start, "Meshes (*.stl *.ply *.obj *.off)")
         if not path:
             return
+        other = OTHER[role]
+        if other in self.paths and os.path.realpath(path) == os.path.realpath(self.paths[other]):
+            raise ValueError(f"That file is already loaded as the {other} arch. "
+                             f"Pick the file of the {role} arch.")
+        if role in self.paths and other in self.paths:
+            ans = QtWidgets.QMessageBox.question(
+                self, "Replace this arch?",
+                f"Replace the {role} arch with {os.path.basename(path)}?\n\n"
+                f"The {other} arch ({os.path.basename(self.paths[other])}) stays loaded. Make sure "
+                "both scans are from the same case, or press Clear all to start over.",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if ans != QtWidgets.QMessageBox.Yes:
+                return
         files = {role: path}
         partner = self.offer_opposing(role, path)
         if partner:
@@ -866,7 +959,7 @@ class Window(QtWidgets.QMainWindow):
 
     # ---- casting (in a background thread, with a progress window)
     def _update_drain_controls(self, *_):
-        for w in (self.drain_count, self.drain_size):
+        for w in (self.drain_count, self.drain_size, self.drain_gap):
             w.setEnabled(self.drain_cb.isChecked())
 
     def params(self):
@@ -891,12 +984,12 @@ class Window(QtWidgets.QMainWindow):
         # Nothing changed since the last build (casts are cleared whenever a scan changes):
         # keep them instead of building the same casts again.
         if (self.cast_local and set(self.cast_local) == set(self.scans)
-                and self._built_params == self.params()):
+                and self._built_settings == self._settings()):
             self.refresh_status(f"<span style='color:{C_OK}'>Casts are up to date: "
                                 "nothing changed since they were generated.</span>")
             return
         self.cast_local, self.reports = {}, {}
-        self._built_params = self.params()
+        self._built_settings = self._settings()
 
         self.progress = QtWidgets.QProgressDialog("Starting…", "Cancel", 0, 100, self)
         self.progress.setWindowTitle("Generating casts")
@@ -910,7 +1003,8 @@ class Window(QtWidgets.QMainWindow):
         jobs = self.jobs()
         for role in set(self._stage_caches) - set(jobs):
             del self._stage_caches[role]           # that jaw was removed: free its memory
-        self._worker = CastWorker(jobs, self.params(), self._stage_caches)
+        self._worker = CastWorker(jobs, self.params(), self._stage_caches,
+                                  self._built_settings[1] or core.DRAIN_GAP_MM)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self._on_progress)
@@ -945,7 +1039,10 @@ class Window(QtWidgets.QMainWindow):
         self._extra = ""
 
     def _on_done(self, result):
-        self.apply_result(result)
+        if self._worker._stop:               # cancelled while it was finishing: don't show it
+            self._on_cancelled()
+        else:
+            self.apply_result(result)
 
     def apply_result(self, result):
         self.cast_local = {r: v[0] for r, v in result.items()}
@@ -967,7 +1064,10 @@ class Window(QtWidgets.QMainWindow):
     def export(self):
         if not self.cast_local:
             raise ValueError("Generate the cast(s) first.")
-        leaky = [r for r in self.cast_local if not self.reports[r]["watertight"]]
+        if self._stale():
+            raise ValueError("The settings changed since the casts were generated. "
+                             "Press Regenerate, then export.")
+        leaky = [r for r in self.cast_local if not core._sound(self.reports[r])]
         if leaky:
             ans = QtWidgets.QMessageBox.warning(
                 self, "Not watertight",
@@ -988,6 +1088,22 @@ class Window(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
             if ans != QtWidgets.QMessageBox.Yes:
                 return
+        drain_issues = []
+        for role, r in self.reports.items():
+            wanted = r.get("drain_requested", 0)
+            if r.get("hollow") and wanted:
+                if r.get("drain_holes", 0) != wanted:
+                    drain_issues.append(f"{role.title()}: asked for {wanted} drain holes, "
+                                        f"cut {r.get('drain_holes', 0)}.")
+                if not r.get("drain_verified"):
+                    drain_issues.append(f"{role.title()}: the drain holes could not be verified as open.")
+        if drain_issues:
+            ans = QtWidgets.QMessageBox.warning(
+                self, "Check the drain holes",
+                "\n".join(drain_issues) + "\n\nLook at them in your slicer before printing.\n\nExport anyway?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if ans != QtWidgets.QMessageBox.Yes:
+                return
         first = next(iter(self.paths.values()), "")
         suggestion = os.path.join(os.path.dirname(first), "case.stl") if first else "case.stl"
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -995,17 +1111,56 @@ class Window(QtWidgets.QMainWindow):
         if not path:
             return
         base = path[:-4] if path.lower().endswith(".stl") else path
-        saved = []
-        for role, local in casts.items():
-            if self.print_cb.isChecked():
-                out = local.copy()
-                out.apply_translation([0, 0, -out.bounds[0, 2]])   # base on z = 0
-            else:
-                out = self.cast_in_bite(role, local)                # closed-bite position
-            fn = f"{base}_{role}.stl"
-            out.export(fn)
-            saved.append(os.path.basename(fn))
-        self.refresh_status(f"<span style='color:{C_OK}'>Saved:</span> " + ", ".join(saved))
+        # decide every file name first, and never touch one of the scans that were opened
+        files = {role: f"{base}_{role}.stl" for role in casts}
+        scans = {os.path.normcase(os.path.realpath(p)) for p in self.paths.values()}
+        for fn in files.values():
+            if os.path.normcase(os.path.realpath(fn)) in scans:
+                raise ValueError(f"{os.path.basename(fn)} is one of the scan files you opened. "
+                                 "Choose another name so the scan is not replaced.")
+            if os.path.isdir(fn):
+                raise ValueError(f"{os.path.basename(fn)} is a folder. Choose another name.")
+        old = [os.path.basename(fn) for fn in files.values() if os.path.exists(fn)]
+        if old:
+            ans = QtWidgets.QMessageBox.question(
+                self, "Replace files?", "These files already exist:\n\n" + "\n".join(old) +
+                "\n\nReplace them?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if ans != QtWidgets.QMessageBox.Yes:
+                return
+        import trimesh        # here, not at the top: the splash screen must show before the heavy imports
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            data, failed = {}, []
+            for role, local in casts.items():
+                if self.print_cb.isChecked():
+                    out = local.copy()
+                    out.apply_translation([0, 0, -out.bounds[0, 2]])   # base on z = 0
+                else:
+                    out = self.cast_in_bite(role, local)                # closed-bite position
+                data[files[role]] = out.export(file_type="stl")
+                # read the file back, as the slicer will: it must still be a sound, closed solid
+                # with its drain holes open (text can change that)
+                again = trimesh.load(io.BytesIO(data[files[role]]), file_type="stl")
+                if role not in leaky and not core._sound(core.check_cast(again)):
+                    failed.append(f"The {role} file is not a sound closed solid after saving.")
+                report = self.reports[role]
+                if report.get("drain_verified"):
+                    seen = again if self.print_cb.isChecked() else self.cast_in_bite(role, again)
+                    if not core.verify_vents(seen, report):
+                        failed.append(f"The {role} drain holes are no longer open in the saved file "
+                                      "(check the text you added).")
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        if failed:
+            ans = QtWidgets.QMessageBox.warning(
+                self, "Check the saved files", "\n".join(failed) + "\n\nSave anyway?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if ans != QtWidgets.QMessageBox.Yes:
+                return
+        write_group(data)
+        self.refresh_status(f"<span style='color:{C_OK}'>Saved:</span> " +
+                            ", ".join(html.escape(os.path.basename(fn)) for fn in data))
 
     def closeEvent(self, e):
         if self._thread is not None:
