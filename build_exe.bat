@@ -24,6 +24,8 @@ pyinstaller --noconfirm --clean --windowed --onedir --name Scan2Cast ^
   --hidden-import scipy.spatial ^
   scan2cast.py || goto :error
 
+copy /y LICENSE.md dist\Scan2Cast\ >nul || goto :error
+
 echo.
 echo Done. Your app is in dist\Scan2Cast\Scan2Cast.exe
 echo Zip the whole dist\Scan2Cast folder to share it.
