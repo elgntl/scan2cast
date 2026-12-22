@@ -1,4 +1,4 @@
-Required Notice: Copyright (c) 2026 elgntl (https://www.linkedin.com/in/elgntl/)
+Required Notice: Copyright (c) 2026 Mohamed Ahmed (https://www.linkedin.com/in/elgntl/)
 
 Required Notice: For a commercial license, contact the author on LinkedIn: https://www.linkedin.com/in/elgntl/
 
